@@ -26,8 +26,8 @@ class UpdateService {
       MethodChannel('com.kyouma.kyoucodej/updater');
 
   static const String githubRepo = 'HououinKyoumaa/KyouJavs';
-  static String currentAppVersion = '2.0.0';
-  static int currentBuildNumber = 3;
+  static String currentAppVersion = '2.1.0';
+  static int currentBuildNumber = 4;
 
   static Future<String> getAppVersion() async {
     try {

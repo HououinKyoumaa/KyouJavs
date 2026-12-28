@@ -14,6 +14,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Rational
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -27,8 +28,17 @@ class MainActivity : FlutterFragmentActivity() {
     private val CONTROLS_CHANNEL = "com.kyouma.kyoucodej/player_controls"
     private val PIP_CHANNEL = "com.kyouma.kyoucodej/pip"
     private val PRIVACY_CHANNEL = "com.kyouma.kyoucodej/privacy"
+    private val CAST_SERVICE_CHANNEL = "com.kyouma.kyoucodej/cast_service"
 
     private var pipChannel: MethodChannel? = null
+
+    companion object {
+        private var castChannel: MethodChannel? = null
+
+        fun notifyCastStopped() {
+            castChannel?.invokeMethod("onStopCastFromNotification", null)
+        }
+    }
 
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
@@ -42,7 +52,7 @@ class MainActivity : FlutterFragmentActivity() {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
 
-        // 1. Media Channel (Save HD Cover & External Player)
+        // 1. Media Channel (Save HD Cover, External Player, Web Video Caster)
         MethodChannel(messenger, MEDIA_CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "saveImageToGallery" -> {
@@ -57,6 +67,37 @@ class MainActivity : FlutterFragmentActivity() {
                         result.success(savedPath)
                     } catch (e: Exception) {
                         result.error("SAVE_ERROR", e.message, null)
+                    }
+                }
+                "openWebVideoCaster" -> {
+                    val url = call.argument<String>("url")
+                    val title = call.argument<String>("title") ?: "KyouCodeJ"
+                    if (url.isNullOrEmpty()) {
+                        result.error("NO_URL", "Empty video url", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(Uri.parse(url), "video/*")
+                            setPackage("com.instantbits.cast.webvideo")
+                            putExtra("title", title)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (_: Exception) {
+                        try {
+                            val marketIntent = Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse("market://details?id=com.instantbits.cast.webvideo")
+                            ).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(marketIntent)
+                            result.success(false)
+                        } catch (e2: Exception) {
+                            result.error("WVC_ERROR", e2.message, null)
+                        }
                     }
                 }
                 "openExternalPlayer" -> {
@@ -117,7 +158,7 @@ class MainActivity : FlutterFragmentActivity() {
                                 .setAspectRatio(Rational(16, 9))
                             enterPictureInPictureMode(builder.build())
                             result.success(true)
-                        } catch (e: Exception) {
+                        } catch (_: Exception) {
                             result.success(false)
                         }
                     } else {
@@ -148,7 +189,7 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                 }
                 "setBrightness" -> {
-                    val value = (call.argument<Double>("value") ?: 0.5).toFloat().coerceIn(0.02f, 1.0f)
+                    val value = (call.argument<Double>("value") ?: 0.5).toFloat().coerceIn(0.01f, 1.0f)
                     val params = window.attributes
                     params.screenBrightness = value
                     window.attributes = params
@@ -186,7 +227,34 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
 
-        // 5. App Updater Channel (GitHub OTA + FileProvider Installer)
+        // 5. Cast Foreground Service Channel
+        val cChannel = MethodChannel(messenger, CAST_SERVICE_CHANNEL)
+        castChannel = cChannel
+        cChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startCastService" -> {
+                    val title = call.argument<String>("title") ?: "KyouCodeJ • Transmitiendo a TV"
+                    val subtitle = call.argument<String>("subtitle") ?: "Transmisión DLNA activa"
+                    val intent = Intent(this, CastForegroundService::class.java).apply {
+                        action = CastForegroundService.ACTION_START
+                        putExtra("title", title)
+                        putExtra("subtitle", subtitle)
+                    }
+                    ContextCompat.startForegroundService(this, intent)
+                    result.success(true)
+                }
+                "stopCastService" -> {
+                    val intent = Intent(this, CastForegroundService::class.java).apply {
+                        action = CastForegroundService.ACTION_STOP
+                    }
+                    startService(intent)
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // 6. App Updater & Cache Manager Channel
         MethodChannel(messenger, UPDATER_CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "getAppInfo" -> {
@@ -203,12 +271,12 @@ class MainActivity : FlutterFragmentActivity() {
                     } catch (_: Exception) {
                         null
                     }
-                    val versionName = pInfo?.versionName ?: "2.0.0"
+                    val versionName = pInfo?.versionName ?: "2.1.0"
                     val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        pInfo?.longVersionCode ?: 3L
+                        pInfo?.longVersionCode ?: 4L
                     } else {
                         @Suppress("DEPRECATION")
-                        (pInfo?.versionCode ?: 3).toLong()
+                        (pInfo?.versionCode ?: 4).toLong()
                     }
                     result.success(
                         mapOf(
@@ -224,6 +292,40 @@ class MainActivity : FlutterFragmentActivity() {
                         result.success(dir.absolutePath)
                     } catch (e: Exception) {
                         result.error("CACHE_DIR_ERROR", e.message, null)
+                    }
+                }
+                "getCacheSize" -> {
+                    try {
+                        fun dirSize(file: File?): Long {
+                            if (file == null || !file.exists()) return 0L
+                            if (file.isFile) return file.length()
+                            var sum = 0L
+                            file.listFiles()?.forEach { sum += dirSize(it) }
+                            return sum
+                        }
+                        var total = dirSize(applicationContext.cacheDir)
+                        if (applicationContext.externalCacheDir != null &&
+                            applicationContext.externalCacheDir != applicationContext.cacheDir
+                        ) {
+                            total += dirSize(applicationContext.externalCacheDir)
+                        }
+                        result.success(total)
+                    } catch (_: Exception) {
+                        result.success(0L)
+                    }
+                }
+                "clearCache" -> {
+                    try {
+                        fun deleteChildren(dir: File?) {
+                            dir?.listFiles()?.forEach { child ->
+                                if (child.isDirectory) child.deleteRecursively() else child.delete()
+                            }
+                        }
+                        deleteChildren(applicationContext.cacheDir)
+                        deleteChildren(applicationContext.externalCacheDir)
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.success(false)
                     }
                 }
                 "installApk" -> {

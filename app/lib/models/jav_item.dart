@@ -201,6 +201,7 @@ class JavItem {
   String notes;
   int lastPositionMs;
   int durationMs;
+  String? lastServerName;
   int savedAt;
 
   JavItem({
@@ -237,6 +238,7 @@ class JavItem {
     this.notes = '',
     this.lastPositionMs = 0,
     this.durationMs = 0,
+    this.lastServerName,
     int? savedAt,
   }) : savedAt = savedAt ?? DateTime.now().millisecondsSinceEpoch;
 
@@ -304,6 +306,7 @@ class JavItem {
     notes = other.notes;
     lastPositionMs = other.lastPositionMs;
     durationMs = other.durationMs;
+    lastServerName = other.lastServerName;
     savedAt = other.savedAt;
   }
 
@@ -410,6 +413,7 @@ class JavItem {
       durationMs: json['duration_ms'] is int
           ? json['duration_ms']
           : (int.tryParse('${json['duration_ms'] ?? 0}') ?? 0),
+      lastServerName: json['last_server_name']?.toString(),
       savedAt: json['saved_at'] is int
           ? json['saved_at']
           : DateTime.now().millisecondsSinceEpoch,
@@ -445,6 +449,7 @@ class JavItem {
         'notes': notes,
         'last_position_ms': lastPositionMs,
         'duration_ms': durationMs,
+        if (lastServerName != null) 'last_server_name': lastServerName,
         'saved_at': savedAt,
       };
 }

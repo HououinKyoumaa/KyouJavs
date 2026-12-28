@@ -157,4 +157,12 @@ class DatabaseService {
     final db = await database;
     await db.delete('search_history');
   }
+
+  static Future<void> clearPlaybackHistory(Iterable<JavItem> items) async {
+    for (final item in items) {
+      item.lastPositionMs = 0;
+      item.durationMs = 0;
+      await upsertItem(item);
+    }
+  }
 }

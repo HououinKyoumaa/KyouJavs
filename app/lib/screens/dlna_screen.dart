@@ -1,16 +1,23 @@
 import 'dart:convert';
 import 'package:dlna_dart/dlna.dart';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../services/cast_service.dart';
 import '../theme/app_colors.dart';
+import '../utils/cast_proxy_server.dart';
 
 class DlnaDevicesScreen extends StatefulWidget {
   final String videoUrl;
   final String title;
+  final String referer;
+  final String? userAgent;
 
   const DlnaDevicesScreen({
     super.key,
     required this.videoUrl,
     required this.title,
+    this.referer = 'https://jav.guru/',
+    this.userAgent,
   });
 
   @override
@@ -65,35 +72,83 @@ class _DlnaDevicesScreenState extends State<DlnaDevicesScreen> {
     messenger.showSnackBar(
       SnackBar(
         backgroundColor: AppColors.card,
-        content: Text('Enviando video a ${device.info.friendlyName}...'),
+        content: Text('Iniciando Proxy Local y conectando a ${device.info.friendlyName}...'),
       ),
     );
 
-    final ok = await _sendPayload(device);
-    if (!mounted) return;
-    setState(() => _isSending = false);
+    try {
+      // Launch local Wi-Fi HTTP proxy so Samsung/LG TVs get proper HEAD, Range, Referer & rewritten m3u8!
+      final localProxyUrl = await CastProxyServer().startProxy(
+        widget.videoUrl,
+        referer: widget.referer,
+        userAgent: widget.userAgent,
+      );
 
-    if (ok) {
-      messenger.showSnackBar(
-        SnackBar(
-          backgroundColor: AppColors.statusVisto,
-          content: Text('Transmitiendo en ${device.info.friendlyName}'),
-        ),
-      );
-      Navigator.pop(context, true);
-    } else {
-      messenger.showSnackBar(
-        const SnackBar(
-          backgroundColor: Colors.redAccent,
-          content: Text(
-            'La TV rechazó el enlace. Prueba activar el Modo Proxy Pi antes de enviar a TV.',
-          ),
-        ),
-      );
+      bool ok = await _sendPayload(device, localProxyUrl);
+
+      // Try alternative port on same TV (e.g. Samsung 7678 vs 9197)
+      if (!ok) {
+        final currentHost = Uri.tryParse(device.info.URLBase)?.host ?? '';
+        for (final other in _devices.values) {
+          final otherHost = Uri.tryParse(other.info.URLBase)?.host ?? '';
+          if (other != device &&
+              (otherHost == currentHost || other.info.friendlyName == device.info.friendlyName)) {
+            ok = await _sendPayload(other, localProxyUrl);
+            if (ok) {
+              device = other;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!mounted) return;
+      setState(() => _isSending = false);
+
+      if (ok) {
+        final prefs = await SharedPreferences.getInstance();
+        try {
+          await prefs.setString('kyoucodej_dlna_control_url', device.controlURL('AVTransport'));
+        } catch (_) {}
+
+        await CastService.startCast(
+          title: 'KyouCodeJ • Transmitiendo a TV',
+          subtitle: '${device.info.friendlyName} • ${widget.title}',
+        );
+
+        if (mounted) {
+          messenger.showSnackBar(
+            SnackBar(
+              backgroundColor: AppColors.statusVisto,
+              content: Text('Reproduciendo en ${device.info.friendlyName} (Proxy activo)'),
+            ),
+          );
+          Navigator.pop(context, true);
+        }
+      } else {
+        await CastProxyServer().stop();
+        if (mounted) {
+          messenger.showSnackBar(
+            const SnackBar(
+              backgroundColor: Colors.redAccent,
+              content: Text(
+                'La TV rechazó la reproducción. Prueba el otro puerto en la lista o Web Video Caster.',
+              ),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isSending = false);
+        messenger.showSnackBar(
+          SnackBar(backgroundColor: Colors.redAccent, content: Text('Error: $e')),
+        );
+      }
     }
   }
 
-  Future<bool> _sendPayload(DLNADevice device) async {
+  Future<bool> _sendPayload(DLNADevice device, String streamUrl) async {
     try {
       const stopBody = '''<?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -103,7 +158,7 @@ class _DlnaDevicesScreenState extends State<DlnaDevicesScreen> {
         await device.request('Stop', utf8.encode(stopBody));
       } catch (_) {}
 
-      await _setUrl(device, widget.videoUrl, widget.title);
+      await _setUrl(device, streamUrl, widget.title, minimal: false);
       await Future.delayed(const Duration(milliseconds: 1200));
 
       const playBody = '''<?xml version="1.0" encoding="utf-8" standalone="yes"?>
@@ -115,11 +170,25 @@ class _DlnaDevicesScreenState extends State<DlnaDevicesScreen> {
       } catch (_) {}
       return true;
     } catch (_) {
-      return false;
+      try {
+        await _setUrl(device, streamUrl, widget.title, minimal: true);
+        await Future.delayed(const Duration(milliseconds: 1200));
+        const playBody = '''<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+  <s:Body><u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><Speed>1</Speed></u:Play></s:Body>
+</s:Envelope>''';
+        try {
+          await device.request('Play', utf8.encode(playBody));
+        } catch (_) {}
+        return true;
+      } catch (_) {
+        return false;
+      }
     }
   }
 
-  Future<void> _setUrl(DLNADevice device, String url, String title) async {
+  Future<void> _setUrl(DLNADevice device, String url, String title,
+      {required bool minimal}) async {
     final isHls = url.contains('.m3u8');
     String esc(String s) => s
         .replaceAll('&', '&amp;')
@@ -129,19 +198,22 @@ class _DlnaDevicesScreenState extends State<DlnaDevicesScreen> {
         .replaceAll('"', '&quot;');
 
     final encodedUrl = esc(url);
-    final encodedTitle = esc(title);
-    final protocolInfo = isHls
-        ? 'http-get:*:application/vnd.apple.mpegurl:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000'
-        : 'http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000';
-
-    final metadata =
-        '''<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">
+    String metaEscaped = '';
+    if (!minimal) {
+      final encodedTitle = esc(title);
+      final protocolInfo = isHls
+          ? 'http-get:*:application/vnd.apple.mpegurl:DLNA.ORG_PN=APPLE_HTTP_M3U8;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000'
+          : 'http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_BL_CIF15_AAC;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000';
+      final metadata =
+          '''<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">
   <item id="1" parentID="0" restricted="0">
     <dc:title>$encodedTitle</dc:title>
     <upnp:class>object.item.videoItem</upnp:class>
     <res protocolInfo="$protocolInfo">$encodedUrl</res>
   </item>
 </DIDL-Lite>''';
+      metaEscaped = esc(metadata);
+    }
 
     final soapBody = '''<?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -149,7 +221,7 @@ class _DlnaDevicesScreenState extends State<DlnaDevicesScreen> {
     <u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
       <InstanceID>0</InstanceID>
       <CurrentURI>$encodedUrl</CurrentURI>
-      <CurrentURIMetaData>${esc(metadata)}</CurrentURIMetaData>
+      <CurrentURIMetaData>$metaEscaped</CurrentURIMetaData>
     </u:SetAVTransportURI>
   </s:Body>
 </s:Envelope>''';
@@ -159,7 +231,15 @@ class _DlnaDevicesScreenState extends State<DlnaDevicesScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final keys = _devices.keys.toList();
+    final sortedKeys = _devices.keys.toList()
+      ..sort((a, b) {
+        final a7678 = a.contains(':7678');
+        final b7678 = b.contains(':7678');
+        if (a7678 && !b7678) return -1;
+        if (!a7678 && b7678) return 1;
+        return a.compareTo(b);
+      });
+
     return Scaffold(
       backgroundColor: AppColors.bg,
       appBar: AppBar(
@@ -170,6 +250,15 @@ class _DlnaDevicesScreenState extends State<DlnaDevicesScreen> {
           style: TextStyle(fontWeight: FontWeight.w800),
         ),
         actions: [
+          if (CastService.isCasting)
+            IconButton(
+              tooltip: 'Detener Cast',
+              onPressed: () async {
+                await CastService.stopCast();
+                if (mounted) setState(() {});
+              },
+              icon: const Icon(Icons.cast_connected_rounded, color: AppColors.pinkBright),
+            ),
           if (_isSearching)
             const Padding(
               padding: EdgeInsets.all(16),
@@ -187,7 +276,7 @@ class _DlnaDevicesScreenState extends State<DlnaDevicesScreen> {
             ),
         ],
       ),
-      body: keys.isEmpty
+      body: sortedKeys.isEmpty
           ? Center(
               child: Padding(
                 padding: const EdgeInsets.all(28),
@@ -210,17 +299,21 @@ class _DlnaDevicesScreenState extends State<DlnaDevicesScreen> {
             )
           : ListView.separated(
               padding: const EdgeInsets.all(16),
-              itemCount: keys.length,
+              itemCount: sortedKeys.length,
               separatorBuilder: (_, _) => const SizedBox(height: 10),
               itemBuilder: (context, idx) {
-                final k = keys[idx];
+                final k = sortedKeys[idx];
                 final dev = _devices[k]!;
+                final tag = k.contains(':7678')
+                    ? ' [Recomendado]'
+                    : (k.contains(':9197') ? ' [Secundario]' : '');
+
                 return ListTile(
                   tileColor: AppColors.card,
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
                   leading: const Icon(Icons.tv_rounded, color: AppColors.orange, size: 30),
                   title: Text(
-                    dev.info.friendlyName,
+                    '${dev.info.friendlyName}$tag',
                     style: const TextStyle(
                         color: Colors.white, fontWeight: FontWeight.w800),
                   ),

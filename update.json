@@ -1,7 +1,7 @@
 {
-  "version": "2.0.0",
-  "build_number": 3,
-  "file_size": 21372076,
-  "apk_url": "https://github.com/HououinKyoumaa/KyouJavs/releases/download/v2.0.0/KyouCodeJ.apk",
-  "release_notes": "KyouCodeJ v2.0.0:\n• Backend 100% asíncrono (httpx + respaldo anti-Cloudflare curl_cffi + caché de streams)\n• Tipografía Outfit, esqueletos Shimmer, transiciones Hero y barra inferior inteligente\n• Vista Cuadrícula (2 columnas) / Lista en Inicio, Buscar y Mi lista\n• Base de datos SQLite con calificaciones (1-5 estrellas), notas personales, historial de búsqueda y detección de códigos en portapapeles\n• Reproductor nativo con gestos (±10s, brillo, volumen), selector de calidad HLS, subtítulos, PiP, Cast DLNA, auto-cambio de servidor y continuar viendo\n• Privacidad reforzada con FLAG_SECURE y actualizador automático desde GitHub (KyouJavs)"
+  "version": "2.1.0",
+  "build_number": 4,
+  "file_size": 21504280,
+  "apk_url": "https://github.com/HououinKyoumaa/KyouJavs/releases/download/v2.1.0/KyouCodeJ.apk",
+  "release_notes": "KyouCodeJ v2.1.0:\n• Nuevo reproductor nativo Fullscreen horizontal estilo KyouPelis (sin Chewie)\n• Gestos avanzados: doble toque acumulativo (±10s/±20s), mantener presionado para 2.0x temporal, pellizco (Pinch-to-Zoom), brillo/volumen por deslizamiento y candado táctil\n• Auto-Hopper inteligente con Watchdog de buffering (45s), cambio de aspecto (Original/Pantalla completa/Estirado), globo de tiempo al arrastrar y modal de Relacionados dentro del reproductor\n• Cast DLNA Pro con Proxy HTTP local en el teléfono + Servicio en 2do plano (WakeLock/WifiLock) + integración con Web Video Caster y VLC/MX Player\n• Carrusel 'Continuar viendo' en Inicio con reanudación directa en 1 toque y memoria del último servidor\n• Servidor preferido, gestión de caché de portadas e historial en Ajustes, y volver arriba al tocar la pestaña activa"
 }

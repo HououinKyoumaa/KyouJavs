@@ -17,14 +17,41 @@ String formatDurationMs(int ms) {
   return '$mins:$secs';
 }
 
+int resolvePreferredServerIndex(
+  List<StreamOption> streams, {
+  String? preferredServer,
+  String? lastServerName,
+}) {
+  if (streams.isEmpty) return 0;
+  if (lastServerName != null && lastServerName.isNotEmpty) {
+    final idx = streams.indexWhere(
+      (s) => s.name.trim().toUpperCase() == lastServerName.trim().toUpperCase(),
+    );
+    if (idx >= 0) return idx;
+  }
+  if (preferredServer != null && preferredServer.isNotEmpty && preferredServer != 'AUTO') {
+    final idx = streams.indexWhere(
+      (s) => s.name.trim().toUpperCase().contains(preferredServer.trim().toUpperCase()),
+    );
+    if (idx >= 0) return idx;
+  }
+  return 0;
+}
+
 void showJavDetailSheet({
   required BuildContext rootContext,
   required JavItem item,
   required String heroTag,
+  String? preferredServer,
   required void Function(JavItem item, WatchStatus newStatus, {bool? favorite}) onUpdateStatus,
   required void Function(JavItem item, {int? rating, String? notes}) onUpdateMeta,
-  required void Function(JavItem item, int posMs, int durMs, {WatchStatus? autoStatus})
-      onUpdateProgress,
+  required void Function(
+    JavItem item,
+    int posMs,
+    int durMs, {
+    WatchStatus? autoStatus,
+    String? serverName,
+  }) onUpdateProgress,
   required void Function(FilterLink link, String typeLabel) onApplyFilter,
   required void Function(JavItem relatedItem) onOpenRelated,
 }) {
@@ -66,6 +93,33 @@ void showJavDetailSheet({
                 content: Text(
                   '$label copiado: $val',
                   style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+                ),
+              ),
+            );
+          }
+
+          void launchPlayerAt(int index) {
+            Navigator.push(
+              rootContext,
+              MaterialPageRoute(
+                builder: (_) => NativeVideoPlayerScreen(
+                  item: item,
+                  streams: item.streams,
+                  initialIndex: index,
+                  onProgressUpdate: (posMs, durMs, {autoStatus, serverName}) {
+                    onUpdateProgress(
+                      item,
+                      posMs,
+                      durMs,
+                      autoStatus: autoStatus,
+                      serverName: serverName,
+                    );
+                    if (context.mounted) setModalState(() {});
+                  },
+                  onSelectRelated: (rel) {
+                    if (modalContext.mounted) Navigator.pop(modalContext);
+                    onOpenRelated(rel);
+                  },
                 ),
               ),
             );
@@ -181,21 +235,7 @@ void showJavDetailSheet({
                                     size: 16, color: AppColors.orange),
                                 onTap: () {
                                   Navigator.pop(sheetCtx);
-                                  Navigator.push(
-                                    rootContext,
-                                    MaterialPageRoute(
-                                      builder: (_) => NativeVideoPlayerScreen(
-                                        item: item,
-                                        streams: item.streams,
-                                        initialIndex: idx,
-                                        onProgressUpdate: (posMs, durMs, {autoStatus}) {
-                                          onUpdateProgress(item, posMs, durMs,
-                                              autoStatus: autoStatus);
-                                          if (context.mounted) setModalState(() {});
-                                        },
-                                      ),
-                                    ),
-                                  );
+                                  launchPlayerAt(idx);
                                 },
                               ),
                             );
@@ -508,33 +548,71 @@ void showJavDetailSheet({
 
                   const SizedBox(height: 16),
 
-                  // BIG REPRODUCIR BUTTON
-                  SizedBox(
-                    width: double.infinity,
-                    height: 54,
-                    child: ElevatedButton.icon(
-                      onPressed: isFetchingDetail ? null : openPlayOptions,
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.pinkBright,
-                        foregroundColor: Colors.white,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(27),
+                  // BIG REPRODUCIR BUTTON + Quick Server Picker Icon
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          height: 54,
+                          child: ElevatedButton.icon(
+                            onPressed: isFetchingDetail
+                                ? null
+                                : () {
+                                    if (preferredServer != null && item.streams.isNotEmpty) {
+                                      final idx = resolvePreferredServerIndex(
+                                        item.streams,
+                                        preferredServer: preferredServer,
+                                        lastServerName: item.lastServerName,
+                                      );
+                                      launchPlayerAt(idx);
+                                    } else {
+                                      openPlayOptions();
+                                    }
+                                  },
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: AppColors.pinkBright,
+                              foregroundColor: Colors.white,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(27),
+                              ),
+                              elevation: 4,
+                            ),
+                            icon: const Icon(Icons.play_arrow_rounded, size: 28),
+                            label: Text(
+                              isFetchingDetail
+                                  ? 'Cargando servidores...'
+                                  : (progress > 0.02 && progress < 0.92
+                                      ? 'Continuar (${formatDurationMs(item.lastPositionMs)})'
+                                      : 'Reproducir (${item.streams.length} serv.)'),
+                              style: const TextStyle(
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w900,
+                              ),
+                            ),
+                          ),
                         ),
-                        elevation: 4,
                       ),
-                      icon: const Icon(Icons.play_arrow_rounded, size: 28),
-                      label: Text(
-                        isFetchingDetail
-                            ? 'Cargando servidores de video...'
-                            : (progress > 0.02 && progress < 0.92
-                                ? 'Continuar (${formatDurationMs(item.lastPositionMs)}) • ${item.streams.length} serv.'
-                                : 'Reproducir (${item.streams.length} servidores)'),
-                        style: const TextStyle(
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w900,
+                      const SizedBox(width: 10),
+                      SizedBox(
+                        height: 54,
+                        width: 54,
+                        child: ElevatedButton(
+                          onPressed: isFetchingDetail ? null : openPlayOptions,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppColors.cardElevated,
+                            foregroundColor: AppColors.orange,
+                            padding: EdgeInsets.zero,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(27),
+                              side: BorderSide(
+                                color: AppColors.orange.withValues(alpha: 0.45),
+                              ),
+                            ),
+                          ),
+                          child: const Icon(Icons.dns_rounded, size: 23),
                         ),
                       ),
-                    ),
+                    ],
                   ),
 
                   const SizedBox(height: 14),

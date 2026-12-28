@@ -16,6 +16,11 @@ class GuruApiService {
 
   static String get activeBase => _activeBase;
 
+  static Future<void> clearMemoryCache() async {
+    _detailMemCache.clear();
+    _browseMemCache.clear();
+  }
+
   static String proxyImageUrl(String rawUrl) {
     return '$_activeBase/image?url=${Uri.encodeQueryComponent(rawUrl)}';
   }

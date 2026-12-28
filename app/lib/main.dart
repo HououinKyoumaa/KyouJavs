@@ -5,7 +5,9 @@ import 'package:local_auth/local_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'models/jav_item.dart';
 import 'screens/detail_sheet.dart';
+import 'screens/player_screen.dart';
 import 'services/api_service.dart';
+import 'services/cast_service.dart';
 import 'services/database_service.dart';
 import 'services/update_service.dart';
 import 'theme/app_colors.dart';
@@ -13,6 +15,7 @@ import 'widgets/common_widgets.dart';
 import 'widgets/jav_card.dart';
 
 const MethodChannel _privacyChannel = MethodChannel('com.kyouma.kyoucodej/privacy');
+const MethodChannel _updaterChannel = MethodChannel('com.kyouma.kyoucodej/updater');
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -77,7 +80,19 @@ class MainShell extends StatefulWidget {
 class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   static const String _prefsLockKey = 'kyoucodej_lock_enabled_v1';
   static const String _prefsGridKey = 'kyoucodej_grid_view_v1';
+  static const String _prefsPreferredServerKey = 'kyoucodej_pref_server_v1';
   static final RegExp _clipboardCodeRe = RegExp(r'\b([A-Za-z]{2,6}-[0-9]{2,5})\b');
+
+  static const List<Map<String, String?>> _preferredServerOptions = [
+    {'label': 'Preguntar siempre', 'code': null},
+    {'label': 'Automático (Rápido)', 'code': 'AUTO'},
+    {'label': 'STREAM SB', 'code': 'STREAM SB'},
+    {'label': 'STREAM VO', 'code': 'STREAM VO'},
+    {'label': 'STREAM LU', 'code': 'STREAM LU'},
+    {'label': 'STREAM VI', 'code': 'STREAM VI'},
+    {'label': 'STREAM DD', 'code': 'STREAM DD'},
+    {'label': 'STREAM JK', 'code': 'STREAM JK'},
+  ];
 
   static const List<TopCategoryOption> _homeCategories = [
     TopCategoryOption(
@@ -121,6 +136,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   int _currentIndex = 0; // 0: Inicio, 1: Buscar, 2: Mi lista, 3: Ajustes
   bool _isGridView = false;
   bool _navVisible = true;
+  String? _preferredServer;
+
+  // ScrollControllers for tap-active-tab scrollToTop!
+  final ScrollController _homeScrollCtrl = ScrollController();
+  final ScrollController _searchScrollCtrl = ScrollController();
+  final ScrollController _listScrollCtrl = ScrollController();
+
+  // Cache manager state
+  int _cacheBytes = 0;
+  bool _isClearingCache = false;
 
   // Local SQLite data
   final Map<String, JavItem> _savedMap = {};
@@ -178,6 +203,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _homeScrollCtrl.dispose();
+    _searchScrollCtrl.dispose();
+    _listScrollCtrl.dispose();
     _searchController.dispose();
     _listSearchController.dispose();
     super.dispose();
@@ -197,10 +225,61 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   }
 
   Future<void> _initApp() async {
+    CastService.initialize();
     await _loadLocalState();
     _loadHomeFeed(page: 1);
     _checkClipboardForCode();
+    _refreshCacheSize();
     _silentCheckForUpdate();
+  }
+
+  Future<void> _refreshCacheSize() async {
+    try {
+      final bytes = await _updaterChannel.invokeMethod<int>('getCacheSize');
+      if (mounted && bytes != null) setState(() => _cacheBytes = bytes);
+    } catch (_) {}
+  }
+
+  Future<void> _clearImageCache() async {
+    setState(() => _isClearingCache = true);
+    try {
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+      await GuruApiService.clearMemoryCache();
+      await _updaterChannel.invokeMethod('clearCache');
+      await _refreshCacheSize();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppColors.cardElevated,
+          behavior: SnackBarBehavior.floating,
+          content: Text(
+            'Caché de portadas limpiado correctamente.',
+            style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+          ),
+        ),
+      );
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _isClearingCache = false);
+    }
+  }
+
+  String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    final kb = bytes / 1024;
+    if (kb < 1024) return '${kb.toStringAsFixed(1)} KB';
+    return '${(kb / 1024).toStringAsFixed(1)} MB';
+  }
+
+  Future<void> _setPreferredServer(String? code) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (code == null) {
+      await prefs.remove(_prefsPreferredServerKey);
+    } else {
+      await prefs.setString(_prefsPreferredServerKey, code);
+    }
+    if (mounted) setState(() => _preferredServer = code);
   }
 
   Future<void> _setSecureFlag(bool enabled) async {
@@ -213,6 +292,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     final prefs = await SharedPreferences.getInstance();
     final lock = prefs.getBool(_prefsLockKey) ?? false;
     final grid = prefs.getBool(_prefsGridKey) ?? false;
+    final prefSrv = prefs.getString(_prefsPreferredServerKey);
     final version = await UpdateService.getAppVersion();
 
     Map<String, JavItem> loaded = {};
@@ -228,6 +308,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     setState(() {
       _installedVersion = version;
       _isGridView = grid;
+      _preferredServer = prefSrv;
       _lockEnabled = lock;
       _isLocked = lock;
       _savedMap
@@ -604,11 +685,15 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     int posMs,
     int durMs, {
     WatchStatus? autoStatus,
+    String? serverName,
   }) {
     final key = item.code.toUpperCase();
     setState(() {
       item.lastPositionMs = posMs;
       item.durationMs = durMs;
+      if (serverName != null && serverName.isNotEmpty) {
+        item.lastServerName = serverName;
+      }
       if (autoStatus != null) {
         item.status = autoStatus;
       }
@@ -621,12 +706,72 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     DatabaseService.upsertItem(item);
   }
 
+  List<JavItem> get _continueWatchingItems {
+    final list = _savedMap.values
+        .where((it) => it.lastPositionMs > 15000 && it.watchProgress < 0.93)
+        .toList();
+    list.sort((a, b) => b.savedAt.compareTo(a.savedAt));
+    return list;
+  }
+
+  Future<void> _resumeDirectlyFromHome(JavItem item) async {
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(
+        child: CircularProgressIndicator(color: AppColors.pinkBright),
+      ),
+    );
+    try {
+      if (!item.detailsLoaded || item.streams.isEmpty) {
+        final det = await GuruApiService.fetchDetail(item.url);
+        item.mergeDetails(det);
+      }
+      if (!mounted) return;
+      Navigator.pop(context);
+      if (item.streams.isEmpty) {
+        _openItemDetail(item, heroScope: 'cw');
+        return;
+      }
+      final idx = resolvePreferredServerIndex(
+        item.streams,
+        preferredServer: _preferredServer,
+        lastServerName: item.lastServerName,
+      );
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => NativeVideoPlayerScreen(
+            item: item,
+            streams: item.streams,
+            initialIndex: idx,
+            onProgressUpdate: (posMs, durMs, {autoStatus, serverName}) =>
+                _updatePlaybackProgress(
+              item,
+              posMs,
+              durMs,
+              autoStatus: autoStatus,
+              serverName: serverName,
+            ),
+            onSelectRelated: (rel) => _openItemDetail(rel, heroScope: 'rel'),
+          ),
+        ),
+      );
+    } catch (_) {
+      if (mounted) {
+        Navigator.pop(context);
+        _openItemDetail(item, heroScope: 'cw');
+      }
+    }
+  }
+
   void _openItemDetail(JavItem item, {String heroScope = 'item'}) {
     _syncItemState(item);
     showJavDetailSheet(
       rootContext: context,
       item: item,
       heroTag: '${heroScope}_${item.code}_${item.postId}',
+      preferredServer: _preferredServer,
       onUpdateStatus: _updateItemStatus,
       onUpdateMeta: _updateItemMeta,
       onUpdateProgress: _updatePlaybackProgress,
@@ -1004,7 +1149,9 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   // TAB 0: INICIO
   // -------------------------------------------------------------------------
   Widget _buildInicioTab() {
+    final continueList = _continueWatchingItems;
     return CustomScrollView(
+      controller: _homeScrollCtrl,
       slivers: [
         SliverToBoxAdapter(
           child: Stack(
@@ -1212,6 +1359,174 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             ],
           ),
         ),
+        if (continueList.isNotEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 2, 18, 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.play_circle_filled_rounded,
+                          color: AppColors.pinkBright, size: 19),
+                      SizedBox(width: 7),
+                      Text(
+                        'CONTINUAR VIENDO',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 0.8,
+                          color: AppColors.orange,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    height: 148,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: continueList.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 12),
+                      itemBuilder: (ctx, idx) {
+                        final cw = continueList[idx];
+                        return GestureDetector(
+                          onTap: () => _resumeDirectlyFromHome(cw),
+                          onLongPress: () => _openItemDetail(cw, heroScope: 'cw'),
+                          child: Container(
+                            width: 192,
+                            decoration: BoxDecoration(
+                              color: AppColors.card,
+                              borderRadius: BorderRadius.circular(18),
+                              border: Border.all(
+                                color: AppColors.pink.withValues(alpha: 0.4),
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Stack(
+                                  children: [
+                                    SizedBox(
+                                      height: 102,
+                                      width: double.infinity,
+                                      child: cw.bestImage != null
+                                          ? JavNetworkImage(imageUrl: cw.bestImage!)
+                                          : Container(color: AppColors.cardElevated),
+                                    ),
+                                    Positioned.fill(
+                                      child: Container(
+                                        color: Colors.black.withValues(alpha: 0.22),
+                                        child: const Center(
+                                          child: Icon(Icons.play_circle_fill_rounded,
+                                              size: 40, color: Colors.white),
+                                        ),
+                                      ),
+                                    ),
+                                    Positioned(
+                                      top: 6,
+                                      left: 6,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 8, vertical: 3),
+                                        decoration: BoxDecoration(
+                                          gradient: AppColors.badgeGradient,
+                                          borderRadius: BorderRadius.circular(8),
+                                        ),
+                                        child: Text(
+                                          cw.code,
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w900,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    Positioned(
+                                      top: 4,
+                                      right: 4,
+                                      child: GestureDetector(
+                                        onTap: () {
+                                          setState(() {
+                                            cw.lastPositionMs = 0;
+                                            cw.durationMs = 0;
+                                          });
+                                          DatabaseService.upsertItem(cw);
+                                        },
+                                        child: Container(
+                                          padding: const EdgeInsets.all(4),
+                                          decoration: BoxDecoration(
+                                            color: Colors.black.withValues(alpha: 0.65),
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: const Icon(Icons.close_rounded,
+                                              size: 14, color: Colors.white70),
+                                        ),
+                                      ),
+                                    ),
+                                    Positioned(
+                                      bottom: 6,
+                                      right: 6,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: Colors.black.withValues(alpha: 0.72),
+                                          borderRadius: BorderRadius.circular(6),
+                                        ),
+                                        child: Text(
+                                          formatDurationMs(cw.lastPositionMs),
+                                          style: const TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w800,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    Positioned(
+                                      left: 0,
+                                      right: 0,
+                                      bottom: 0,
+                                      child: LinearProgressIndicator(
+                                        value: cw.watchProgress,
+                                        minHeight: 3.5,
+                                        backgroundColor: Colors.black54,
+                                        color: AppColors.pinkBright,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 6),
+                                    child: Text(
+                                      cw.cleanTitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         if (_homeError != null && !_isLoadingHome)
           SliverFillRemaining(
             hasScrollBody: false,
@@ -1487,6 +1802,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   // -------------------------------------------------------------------------
   Widget _buildBuscarTab() {
     return CustomScrollView(
+      controller: _searchScrollCtrl,
       slivers: [
         SliverToBoxAdapter(
           child: Stack(
@@ -2224,6 +2540,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     ),
                   )
                 : CustomScrollView(
+                    controller: _listScrollCtrl,
                     slivers: [
                       _buildFeedSliver(
                         items: filtered,
@@ -2354,6 +2671,191 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     activeTrackColor: AppColors.pink,
                     inactiveThumbColor: const Color(0xFF968CB2),
                     inactiveTrackColor: const Color(0xFF2B2142),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 28),
+            const Text(
+              'REPRODUCCIÓN',
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.8,
+                color: AppColors.pink,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: AppColors.card,
+                borderRadius: BorderRadius.circular(26),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Servidor preferido',
+                    style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.white,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Elige un servidor por defecto para entrar directo al reproductor sin preguntar cada vez.',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: AppColors.textSecondary,
+                      height: 1.35,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: _preferredServerOptions.map((opt) {
+                      final code = opt['code'];
+                      final selected = _preferredServer == code;
+                      return ChoiceChip(
+                        label: Text(
+                          opt['label']!,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                            color: selected ? Colors.white : AppColors.textSecondary,
+                          ),
+                        ),
+                        selected: selected,
+                        selectedColor: AppColors.pinkBright,
+                        backgroundColor: AppColors.cardElevated,
+                        onSelected: (_) => _setPreferredServer(code),
+                      );
+                    }).toList(),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 28),
+            const Text(
+              'ALMACENAMIENTO',
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.8,
+                color: AppColors.pink,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: AppColors.card,
+                borderRadius: BorderRadius.circular(26),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const ScallopBadge(
+                        size: 48,
+                        color: AppColors.cardElevated,
+                        child: Icon(Icons.cleaning_services_rounded,
+                            color: AppColors.orange, size: 23),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Caché e Historial',
+                              style: TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.white,
+                              ),
+                            ),
+                            Text(
+                              'Portadas en caché: ${_formatBytes(_cacheBytes)}',
+                              style: const TextStyle(
+                                  fontSize: 13.5, color: AppColors.textSecondary),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          onPressed: _isClearingCache ? null : _clearImageCache,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppColors.cardElevated,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(20)),
+                          ),
+                          icon: _isClearingCache
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 2, color: Colors.white),
+                                )
+                              : const Icon(Icons.delete_sweep_rounded,
+                                  size: 18, color: AppColors.orange),
+                          label: const Text('Limpiar caché',
+                              style: TextStyle(
+                                  fontSize: 13, fontWeight: FontWeight.w800)),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          onPressed: _continueWatchingItems.isEmpty
+                              ? null
+                              : () async {
+                                  await DatabaseService.clearPlaybackHistory(
+                                      _savedMap.values);
+                                  if (!mounted) return;
+                                  setState(() {});
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      backgroundColor: AppColors.cardElevated,
+                                      behavior: SnackBarBehavior.floating,
+                                      content: Text(
+                                        'Historial de reproducción limpiado.',
+                                        style: TextStyle(
+                                            color: Colors.white,
+                                            fontWeight: FontWeight.w700),
+                                      ),
+                                    ),
+                                  );
+                                },
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF4C1D2D),
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(20)),
+                          ),
+                          icon: const Icon(Icons.history_toggle_off_rounded,
+                              size: 18, color: AppColors.pinkBright),
+                          label: const Text('Limpiar historial',
+                              style: TextStyle(
+                                  fontSize: 13, fontWeight: FontWeight.w800)),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -2568,10 +3070,26 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
     return Expanded(
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => setState(() {
-          _currentIndex = index;
-          _navVisible = true;
-        }),
+        onTap: () {
+          if (_currentIndex == index) {
+            final ctrl = index == 0
+                ? _homeScrollCtrl
+                : (index == 1 ? _searchScrollCtrl : (index == 2 ? _listScrollCtrl : null));
+            if (ctrl != null && ctrl.hasClients) {
+              ctrl.animateTo(
+                0,
+                duration: const Duration(milliseconds: 350),
+                curve: Curves.easeOutCubic,
+              );
+            }
+          } else {
+            setState(() {
+              _currentIndex = index;
+              _navVisible = true;
+            });
+            if (index == 3) _refreshCacheSize();
+          }
+        },
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
