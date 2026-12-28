@@ -1,0 +1,13 @@
+-keep class io.flutter.app.** { *; }
+-keep class io.flutter.plugin.** { *; }
+-keep class io.flutter.util.** { *; }
+-keep class io.flutter.view.** { *; }
+-keep class io.flutter.** { *; }
+-keep class io.flutter.plugins.** { *; }
+-keep class com.kyouma.kyoucodej.** { *; }
+-keep class androidx.biometric.** { *; }
+-keep class androidx.media3.** { *; }
+-dontwarn androidx.media3.**
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.annotation.**
+-dontwarn com.google.android.play.core.**

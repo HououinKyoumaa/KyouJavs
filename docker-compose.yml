@@ -1,0 +1,19 @@
+services:
+  backend:
+    build: ./backend
+    container_name: guru-backend
+    restart: unless-stopped
+    ports:
+      - "8005:8000"
+    networks:
+      - guru-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  guru-net:
+    driver: bridge

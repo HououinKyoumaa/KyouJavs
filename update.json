@@ -1,0 +1,7 @@
+{
+  "version": "2.0.0",
+  "build_number": 3,
+  "file_size": 21372076,
+  "apk_url": "https://github.com/HououinKyoumaa/KyouJavs/releases/download/v2.0.0/KyouCodeJ.apk",
+  "release_notes": "KyouCodeJ v2.0.0:\n• Backend 100% asíncrono (httpx + respaldo anti-Cloudflare curl_cffi + caché de streams)\n• Tipografía Outfit, esqueletos Shimmer, transiciones Hero y barra inferior inteligente\n• Vista Cuadrícula (2 columnas) / Lista en Inicio, Buscar y Mi lista\n• Base de datos SQLite con calificaciones (1-5 estrellas), notas personales, historial de búsqueda y detección de códigos en portapapeles\n• Reproductor nativo con gestos (±10s, brillo, volumen), selector de calidad HLS, subtítulos, PiP, Cast DLNA, auto-cambio de servidor y continuar viendo\n• Privacidad reforzada con FLAG_SECURE y actualizador automático desde GitHub (KyouJavs)"
+}

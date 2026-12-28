@@ -1,0 +1,23 @@
+# Python / Local venv
+.venv/
+__pycache__/
+*.pyc
+
+# Flutter / Android build artifacts & signing secrets
+app/build/
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/android/.gradle/
+app/android/local.properties
+app/android/app/*.jks
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
