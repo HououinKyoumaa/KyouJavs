@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +10,7 @@ import 'screens/player_screen.dart';
 import 'services/api_service.dart';
 import 'services/cast_service.dart';
 import 'services/database_service.dart';
+import 'services/download_manager.dart';
 import 'services/update_service.dart';
 import 'theme/app_colors.dart';
 import 'widgets/common_widgets.dart';
@@ -79,6 +81,7 @@ class MainShell extends StatefulWidget {
 
 class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   static const String _prefsLockKey = 'kyoucodej_lock_enabled_v1';
+  static const String _prefsDiscreetKey = 'kyoucodej_discreet_mode_v1';
   static const String _prefsGridKey = 'kyoucodej_grid_view_v1';
   static const String _prefsPreferredServerKey = 'kyoucodej_pref_server_v1';
   static final RegExp _clipboardCodeRe = RegExp(r'\b([A-Za-z]{2,6}-[0-9]{2,5})\b');
@@ -97,6 +100,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   static const List<TopCategoryOption> _homeCategories = [
     TopCategoryOption(
         key: 'recientes', label: 'RECIENTES', path: '/', icon: Icons.fiber_new_rounded),
+    TopCategoryOption(
+        key: 'siguiendo',
+        label: 'SIGUIENDO',
+        path: '/siguiendo/',
+        icon: Icons.notifications_active_rounded),
     TopCategoryOption(
         key: 'subs',
         label: 'SUBS',
@@ -150,9 +158,14 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   // Local SQLite data
   final Map<String, JavItem> _savedMap = {};
   List<String> _searchHistory = [];
+  List<FollowedCreator> _followedCreators = [];
+  final Set<String> _followedPaths = {};
+  List<CustomListModel> _customLists = [];
+  Map<int, Set<String>> _customListMemberships = {};
 
   // Security & Privacy
   bool _lockEnabled = false;
+  bool _discreetMode = false;
   bool _isLocked = false;
   bool _isAuthenticating = false;
   final LocalAuthentication _localAuth = LocalAuthentication();
@@ -188,9 +201,10 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   bool _hasSearched = false;
   String? _searchError;
 
-  // MI LISTA state (with internal search + actress/studio filter + rating sort)
+  // MI LISTA state (with internal search + custom lists + rating sort)
   final TextEditingController _listSearchController = TextEditingController();
   String _selectedFilter = 'Todos';
+  int? _selectedCustomListId;
   String _sortBy = 'recientes'; // recientes, rating, codigo, fecha
 
   @override
@@ -291,15 +305,23 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   Future<void> _loadLocalState() async {
     final prefs = await SharedPreferences.getInstance();
     final lock = prefs.getBool(_prefsLockKey) ?? false;
+    final discreet = prefs.getBool(_prefsDiscreetKey) ?? false;
     final grid = prefs.getBool(_prefsGridKey) ?? false;
     final prefSrv = prefs.getString(_prefsPreferredServerKey);
     final version = await UpdateService.getAppVersion();
 
     Map<String, JavItem> loaded = {};
     List<String> history = [];
+    List<FollowedCreator> followed = [];
+    List<CustomListModel> lists = [];
+    Map<int, Set<String>> memberships = {};
     try {
       loaded = await DatabaseService.loadAllSavedItems();
       history = await DatabaseService.getSearchHistory();
+      followed = await DatabaseService.getFollowedCreators();
+      lists = await DatabaseService.getCustomLists();
+      memberships = await DatabaseService.getAllCustomListMemberships();
+      await DownloadManager.instance.init();
     } catch (_) {}
 
     await _setSecureFlag(lock);
@@ -310,11 +332,18 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       _isGridView = grid;
       _preferredServer = prefSrv;
       _lockEnabled = lock;
+      _discreetMode = discreet;
       _isLocked = lock;
       _savedMap
         ..clear()
         ..addAll(loaded);
       _searchHistory = history;
+      _followedCreators = followed;
+      _followedPaths
+        ..clear()
+        ..addAll(followed.map((e) => e.path));
+      _customLists = lists;
+      _customListMemberships = memberships;
       for (final it in _homeItems) {
         _syncItemState(it);
       }
@@ -322,6 +351,186 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
 
     if (lock) {
       _authenticateUser();
+    }
+  }
+
+  Future<void> _toggleDiscreetMode(bool enable) async {
+    try {
+      await _privacyChannel.invokeMethod('setDiscreetMode', {'enabled': enable});
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefsDiscreetKey, enable);
+      if (!mounted) return;
+      setState(() => _discreetMode = enable);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppColors.cardElevated,
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 4),
+          content: Text(
+            enable
+                ? 'Modo Discreto activado: el ícono cambiará a "Notas" en unos segundos.'
+                : 'Modo normal restaurado: el ícono volverá a "KyouCodeJ" en unos segundos.',
+            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: Colors.redAccent,
+          behavior: SnackBarBehavior.floating,
+          content: Text('No se pudo cambiar el ícono: $e'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _toggleFollowCreator(FilterLink link, String type) async {
+    final already = _followedPaths.contains(link.path);
+    if (already) {
+      await DatabaseService.unfollowCreator(link.path);
+    } else {
+      await DatabaseService.followCreator(link, type);
+    }
+    final followed = await DatabaseService.getFollowedCreators();
+    if (!mounted) return;
+    setState(() {
+      _followedCreators = followed;
+      _followedPaths
+        ..clear()
+        ..addAll(followed.map((e) => e.path));
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        backgroundColor: AppColors.cardElevated,
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 2),
+        content: Text(
+          already
+              ? 'Dejaste de seguir a ${link.name}'
+              : 'Ahora sigues a ${link.name}',
+          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+        ),
+      ),
+    );
+    if (_homeCategoryKey == 'siguiendo') {
+      _loadFollowingFeed();
+    }
+  }
+
+  Future<CustomListModel?> _createCustomList(String name) async {
+    try {
+      final id = await DatabaseService.createCustomList(name);
+      final lists = await DatabaseService.getCustomLists();
+      final memberships = await DatabaseService.getAllCustomListMemberships();
+      if (!mounted) return null;
+      setState(() {
+        _customLists = lists;
+        _customListMemberships = memberships;
+      });
+      return lists.firstWhere((l) => l.id == id, orElse: () => lists.last);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            backgroundColor: Colors.redAccent,
+            behavior: SnackBarBehavior.floating,
+            content: Text('Ya existe una colección con ese nombre.'),
+          ),
+        );
+      }
+      return null;
+    }
+  }
+
+  Future<void> _toggleCustomListItem(
+      int listId, JavItem item, bool include) async {
+    await DatabaseService.setItemInCustomList(
+      listId: listId,
+      item: item,
+      include: include,
+    );
+    final memberships = await DatabaseService.getAllCustomListMemberships();
+    final saved = await DatabaseService.loadAllSavedItems();
+    if (!mounted) return;
+    setState(() {
+      _customListMemberships = memberships;
+      _savedMap
+        ..clear()
+        ..addAll(saved);
+    });
+  }
+
+  Future<void> _loadFollowingFeed({bool forceRefresh = false}) async {
+    if (_followedCreators.isEmpty) {
+      setState(() {
+        _isLoadingHome = false;
+        _homeError = null;
+        _homeItems = [];
+        _homePage = 1;
+        _homeTotalPages = 1;
+        _homeTitle = 'Siguiendo (0)';
+      });
+      return;
+    }
+
+    setState(() {
+      _isLoadingHome = true;
+      _homeError = null;
+      _homePage = 1;
+      _homeTotalPages = 1;
+      _homeTitle = 'Siguiendo (${_followedCreators.length})';
+    });
+
+    try {
+      final targets = _followedCreators.take(8).toList();
+      final responses = await Future.wait(
+        targets.map(
+          (c) => GuruApiService.browse(
+            path: c.path,
+            page: 1,
+            forceRefresh: forceRefresh,
+          ).catchError((_) => const PaginatedResponse(
+                page: 1,
+                totalPages: 1,
+                hasMore: false,
+                title: '',
+                results: [],
+              )),
+        ),
+      );
+
+      final seen = <String>{};
+      final merged = <JavItem>[];
+      int maxLen = 0;
+      for (final r in responses) {
+        if (r.results.length > maxLen) maxLen = r.results.length;
+      }
+      for (int i = 0; i < maxLen; i++) {
+        for (final r in responses) {
+          if (i < r.results.length) {
+            final item = r.results[i];
+            final key = item.code.toUpperCase();
+            if (seen.add(key)) {
+              _syncItemState(item);
+              merged.add(item);
+            }
+          }
+        }
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _homeItems = merged;
+        _isLoadingHome = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _homeError = 'No se pudo cargar el feed de Siguiendo.';
+        _isLoadingHome = false;
+      });
     }
   }
 
@@ -772,6 +981,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       item: item,
       heroTag: '${heroScope}_${item.code}_${item.postId}',
       preferredServer: _preferredServer,
+      followedPaths: _followedPaths,
+      onToggleFollow: _toggleFollowCreator,
+      customLists: _customLists,
+      customListMemberships: _customListMemberships,
+      onToggleCustomList: _toggleCustomListItem,
+      onCreateCustomList: _createCustomList,
       onUpdateStatus: _updateItemStatus,
       onUpdateMeta: _updateItemMeta,
       onUpdateProgress: _updatePlaybackProgress,
@@ -828,7 +1043,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
       _homeTitle = opt.label;
       _homePage = 1;
     });
-    _loadHomeFeed(page: 1, forceRefresh: opt.key == 'random');
+    if (opt.key == 'siguiendo') {
+      _loadFollowingFeed(forceRefresh: true);
+    } else {
+      _loadHomeFeed(page: 1, forceRefresh: opt.key == 'random');
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -897,24 +1116,31 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   List<JavItem> get _filteredSavedItems {
     final q = _listSearchController.text.trim().toLowerCase();
     final all = _savedMap.values.toList();
+    final customMembers = _selectedCustomListId != null
+        ? (_customListMemberships[_selectedCustomListId!] ?? const <String>{})
+        : null;
     final filtered = all.where((item) {
       bool matchesTab;
-      switch (_selectedFilter) {
-        case 'Viendo':
-          matchesTab = item.status == WatchStatus.viendo;
-          break;
-        case 'Pendiente':
-          matchesTab = item.status == WatchStatus.pendiente;
-          break;
-        case 'Visto':
-          matchesTab = item.status == WatchStatus.visto;
-          break;
-        case 'Favorito':
-          matchesTab = item.isFavorite;
-          break;
-        case 'Todos':
-        default:
-          matchesTab = true;
+      if (customMembers != null) {
+        matchesTab = customMembers.contains(item.code.toUpperCase());
+      } else {
+        switch (_selectedFilter) {
+          case 'Viendo':
+            matchesTab = item.status == WatchStatus.viendo;
+            break;
+          case 'Pendiente':
+            matchesTab = item.status == WatchStatus.pendiente;
+            break;
+          case 'Visto':
+            matchesTab = item.status == WatchStatus.visto;
+            break;
+          case 'Favorito':
+            matchesTab = item.isFavorite;
+            break;
+          case 'Todos':
+          default:
+            matchesTab = true;
+        }
       }
       if (!matchesTab) return false;
       if (q.isEmpty) return true;
@@ -1213,8 +1439,13 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                           const SizedBox(width: 6),
                           IconButton(
                             tooltip: 'Actualizar',
-                            onPressed: () =>
-                                _loadHomeFeed(page: _homePage, forceRefresh: true),
+                            onPressed: () {
+                              if (_homeCategoryKey == 'siguiendo') {
+                                _loadFollowingFeed(forceRefresh: true);
+                              } else {
+                                _loadHomeFeed(page: _homePage, forceRefresh: true);
+                              }
+                            },
                             style: IconButton.styleFrom(
                               backgroundColor: AppColors.card.withValues(alpha: 0.85),
                             ),
@@ -1308,6 +1539,59 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                                   ),
                                 ),
                             ],
+                          ),
+                        ),
+                      ],
+                      if (_homeCategoryKey == 'siguiendo' &&
+                          _followedCreators.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: _followedCreators.map((c) {
+                              return Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: InputChip(
+                                  backgroundColor: AppColors.card,
+                                  side: BorderSide(
+                                      color: AppColors.pink.withValues(alpha: 0.45)),
+                                  avatar: Icon(
+                                    c.type == 'studio'
+                                        ? Icons.business_rounded
+                                        : Icons.face_retouching_natural_rounded,
+                                    size: 15,
+                                    color: AppColors.orange,
+                                  ),
+                                  label: Text(
+                                    c.name,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                  deleteIcon: const Icon(Icons.close_rounded,
+                                      size: 15, color: Colors.white54),
+                                  onPressed: () => _applyFilterInSearch(
+                                    FilterLink(
+                                      name: c.name,
+                                      url: 'https://jav.guru${c.path}',
+                                      path: c.path,
+                                    ),
+                                    typeLabel:
+                                        c.type == 'studio' ? 'Studio' : 'Actriz',
+                                  ),
+                                  onDeleted: () => _toggleFollowCreator(
+                                    FilterLink(
+                                      name: c.name,
+                                      url: 'https://jav.guru${c.path}',
+                                      path: c.path,
+                                    ),
+                                    c.type,
+                                  ),
+                                ),
+                              );
+                            }).toList(),
                           ),
                         ),
                       ],
@@ -1527,7 +1811,47 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               ),
             ),
           ),
-        if (_homeError != null && !_isLoadingHome)
+        if (_homeCategoryKey == 'siguiendo' &&
+            !_isLoadingHome &&
+            _followedCreators.isEmpty)
+          const SliverFillRemaining(
+            hasScrollBody: false,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(32, 10, 32, 120),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  ScallopBadge(
+                    size: 112,
+                    gradient: AppColors.badgeGradient,
+                    child: Icon(Icons.notifications_active_rounded,
+                        size: 46, color: Colors.white),
+                  ),
+                  SizedBox(height: 18),
+                  Text(
+                    'Aún no sigues a nadie',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 21,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.white,
+                    ),
+                  ),
+                  SizedBox(height: 10),
+                  Text(
+                    'Abre cualquier ficha y toca "+ Seguir" junto a una Actriz o Studio para ver todos sus lanzamientos recientes aquí.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      height: 1.4,
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          )
+        else if (_homeError != null && !_isLoadingHome)
           SliverFillRemaining(
             hasScrollBody: false,
             child: Padding(
@@ -2365,13 +2689,75 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                     ],
                   ),
                 ),
+                ListenableBuilder(
+                  listenable: DownloadManager.instance,
+                  builder: (_, _) {
+                    final dlCount = DownloadManager.instance.completedCount +
+                        DownloadManager.instance.activeCount;
+                    return Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        IconButton(
+                          tooltip: 'Descargas Offline',
+                          onPressed: _showDownloadsManagerSheet,
+                          icon: Icon(
+                            Icons.download_for_offline_rounded,
+                            color: DownloadManager.instance.activeCount > 0
+                                ? AppColors.orange
+                                : Colors.greenAccent,
+                            size: 24,
+                          ),
+                        ),
+                        if (dlCount > 0)
+                          Positioned(
+                            right: 5,
+                            top: 5,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 5, vertical: 1),
+                              decoration: BoxDecoration(
+                                color: AppColors.pinkBright,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                '$dlCount',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w900,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+                IconButton(
+                  tooltip: '¿Qué veo hoy?',
+                  onPressed: _showWhatToWatchRoulette,
+                  icon: const Icon(
+                    Icons.casino_rounded,
+                    color: AppColors.pinkBright,
+                    size: 24,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Mini Estadísticas',
+                  onPressed: _showMiniStatsSheet,
+                  icon: const Icon(
+                    Icons.bar_chart_rounded,
+                    color: AppColors.orange,
+                    size: 24,
+                  ),
+                ),
                 IconButton(
                   tooltip: _isGridView ? 'Vista Lista' : 'Vista Cuadrícula',
                   onPressed: _toggleGridView,
                   icon: Icon(
                     _isGridView ? Icons.view_agenda_rounded : Icons.grid_view_rounded,
-                    color: AppColors.orange,
-                    size: 25,
+                    color: Colors.white70,
+                    size: 23,
                   ),
                 ),
                 PopupMenuButton<String>(
@@ -2491,6 +2877,39 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 _buildFilterChip('Visto', label: 'Visto'),
                 const SizedBox(width: 10),
                 _buildFilterChip('Favorito', label: 'Favorito', icon: Icons.favorite_rounded),
+                for (final col in _customLists) ...[
+                  const SizedBox(width: 10),
+                  _buildCustomListChip(col),
+                ],
+                const SizedBox(width: 10),
+                GestureDetector(
+                  onTap: _showCreateCustomListDialog,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+                    decoration: BoxDecoration(
+                      color: AppColors.cardElevated,
+                      borderRadius: BorderRadius.circular(26),
+                      border: Border.all(
+                        color: AppColors.orange.withValues(alpha: 0.55),
+                      ),
+                    ),
+                    child: const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.add_rounded, size: 17, color: AppColors.orange),
+                        SizedBox(width: 5),
+                        Text(
+                          'Nueva lista',
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.orange,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
@@ -2557,9 +2976,12 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   }
 
   Widget _buildFilterChip(String key, {required String label, IconData? icon}) {
-    final bool selected = _selectedFilter == key;
+    final bool selected = _selectedCustomListId == null && _selectedFilter == key;
     return GestureDetector(
-      onTap: () => setState(() => _selectedFilter = key),
+      onTap: () => setState(() {
+        _selectedCustomListId = null;
+        _selectedFilter = key;
+      }),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 13),
@@ -2583,6 +3005,918 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCustomListChip(CustomListModel col) {
+    final bool selected = _selectedCustomListId == col.id;
+    final count = (_customListMemberships[col.id] ?? const <String>{}).length;
+    return GestureDetector(
+      onTap: () => setState(() => _selectedCustomListId = col.id),
+      onLongPress: () => _showManageCustomListDialog(col),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
+        decoration: BoxDecoration(
+          gradient: selected ? AppColors.badgeGradient : null,
+          color: selected ? null : const Color(0xFF2B1F48),
+          borderRadius: BorderRadius.circular(26),
+          border: Border.all(
+            color: selected
+                ? Colors.white24
+                : AppColors.pink.withValues(alpha: 0.4),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.collections_bookmark_rounded,
+                size: 16, color: Colors.white),
+            const SizedBox(width: 7),
+            Text(
+              '${col.name} ($count)',
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: Colors.white,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showCreateCustomListDialog() {
+    final ctrl = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        backgroundColor: AppColors.card,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+        title: const Text('Nueva lista personalizada',
+            style: TextStyle(color: Colors.white, fontWeight: FontWeight.w900)),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          style: const TextStyle(color: Colors.white),
+          decoration: const InputDecoration(
+            hintText: 'Ej. Favoritas 2026, Mejores 4K, Ver en viaje...',
+            hintStyle: TextStyle(color: AppColors.textMuted),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dlgCtx),
+            child: const Text('Cancelar'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              final name = ctrl.text.trim();
+              if (name.isEmpty) return;
+              Navigator.pop(dlgCtx);
+              final created = await _createCustomList(name);
+              if (created != null && mounted) {
+                setState(() => _selectedCustomListId = created.id);
+              }
+            },
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.pinkBright,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text('Crear'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showManageCustomListDialog(CustomListModel col) {
+    final ctrl = TextEditingController(text: col.name);
+    showDialog(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        backgroundColor: AppColors.card,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+        title: const Text('Editar colección',
+            style: TextStyle(color: Colors.white, fontWeight: FontWeight.w900)),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          style: const TextStyle(color: Colors.white),
+          decoration: const InputDecoration(
+            hintText: 'Nombre de la lista',
+            hintStyle: TextStyle(color: AppColors.textMuted),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              Navigator.pop(dlgCtx);
+              await DatabaseService.deleteCustomList(col.id);
+              final lists = await DatabaseService.getCustomLists();
+              final memberships = await DatabaseService.getAllCustomListMemberships();
+              if (!mounted) return;
+              setState(() {
+                if (_selectedCustomListId == col.id) _selectedCustomListId = null;
+                _customLists = lists;
+                _customListMemberships = memberships;
+              });
+            },
+            child: const Text('Eliminar', style: TextStyle(color: Colors.redAccent)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dlgCtx),
+            child: const Text('Cancelar'),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              final newName = ctrl.text.trim();
+              if (newName.isEmpty) return;
+              Navigator.pop(dlgCtx);
+              await DatabaseService.renameCustomList(col.id, newName);
+              final lists = await DatabaseService.getCustomLists();
+              if (!mounted) return;
+              setState(() => _customLists = lists);
+            },
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.pinkBright,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text('Guardar'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // ¿QUÉ VEO HOY? (Ruleta de Pendientes)
+  // -------------------------------------------------------------------------
+  void _showWhatToWatchRoulette() {
+    final pendingPool = _savedMap.values
+        .where((i) => i.status == WatchStatus.pendiente)
+        .toList();
+    final pool = pendingPool.isNotEmpty ? pendingPool : _savedMap.values.toList();
+
+    if (pool.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppColors.cardElevated,
+          behavior: SnackBarBehavior.floating,
+          content: Text(
+            'Guarda algunos títulos en Pendiente primero para usar la ruleta.',
+            style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+          ),
+        ),
+      );
+      return;
+    }
+
+    final rng = Random();
+    JavItem picked = pool[rng.nextInt(pool.length)];
+    final isFromPending = pendingPool.isNotEmpty;
+
+    showDialog(
+      context: context,
+      builder: (dlgCtx) => StatefulBuilder(
+        builder: (ctx, setDlgState) {
+          void spinAgain() {
+            if (pool.length <= 1) return;
+            JavItem next = picked;
+            for (int tries = 0; tries < 6 && next.code == picked.code; tries++) {
+              next = pool[rng.nextInt(pool.length)];
+            }
+            setDlgState(() => picked = next);
+          }
+
+          return Dialog(
+            backgroundColor: AppColors.card,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.casino_rounded,
+                          color: AppColors.pinkBright, size: 24),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          isFromPending
+                              ? '¿Qué veo hoy? (Pendientes)'
+                              : '¿Qué veo hoy? (Mi lista)',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 17,
+                            fontWeight: FontWeight.w900,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close_rounded, color: Colors.white54),
+                        onPressed: () => Navigator.pop(dlgCtx),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 250),
+                    child: Column(
+                      key: ValueKey(picked.code),
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (picked.bestImage != null)
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(18),
+                            child: AspectRatio(
+                              aspectRatio: 16 / 10,
+                              child: JavNetworkImage(imageUrl: picked.bestImage!),
+                            ),
+                          ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 4),
+                              decoration: BoxDecoration(
+                                gradient: AppColors.badgeGradient,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                picked.code,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w900,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                            ),
+                            const Spacer(),
+                            if (picked.rating > 0)
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.star_rounded,
+                                      color: Colors.amber, size: 18),
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    '${picked.rating}/5',
+                                    style: const TextStyle(
+                                      color: Colors.amber,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          picked.cleanTitle,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            height: 1.3,
+                          ),
+                        ),
+                        if (picked.actress.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            picked.actress.join(', '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: AppColors.orange,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: pool.length > 1 ? spinAgain : null,
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.white,
+                            side: const BorderSide(color: AppColors.orange),
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(20)),
+                          ),
+                          icon: const Icon(Icons.casino_outlined,
+                              size: 18, color: AppColors.orange),
+                          label: const Text('Otra vez',
+                              style: TextStyle(fontWeight: FontWeight.w800)),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          onPressed: () {
+                            Navigator.pop(dlgCtx);
+                            _resumeDirectlyFromHome(picked);
+                          },
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppColors.pinkBright,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(20)),
+                          ),
+                          icon: const Icon(Icons.play_arrow_rounded, size: 20),
+                          label: const Text('Ver ahora',
+                              style: TextStyle(fontWeight: FontWeight.w900)),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  TextButton(
+                    onPressed: () {
+                      Navigator.pop(dlgCtx);
+                      _openItemDetail(picked, heroScope: 'roulette');
+                    },
+                    child: const Text(
+                      'Abrir ficha completa',
+                      style: TextStyle(
+                        color: AppColors.textSecondary,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // MINI ESTADÍSTICAS EN MI LISTA
+  // -------------------------------------------------------------------------
+  void _showMiniStatsSheet() {
+    final all = _savedMap.values.toList();
+    final total = all.length;
+    final vistos = all.where((i) => i.status == WatchStatus.visto).length;
+    final viendo = all.where((i) => i.status == WatchStatus.viendo).length;
+    final pendientes = all.where((i) => i.status == WatchStatus.pendiente).length;
+    final favoritos = all.where((i) => i.isFavorite).length;
+    final rated = all.where((i) => i.rating > 0).toList();
+    final avgRating = rated.isEmpty
+        ? 0.0
+        : rated.map((e) => e.rating).reduce((a, b) => a + b) / rated.length;
+    final offlineCount = DownloadManager.instance.completedCount;
+
+    final actressCounts = <String, int>{};
+    final studioCounts = <String, int>{};
+    for (final it in all) {
+      for (final a in it.actress) {
+        final clean = a.trim();
+        if (clean.isNotEmpty) {
+          actressCounts[clean] = (actressCounts[clean] ?? 0) + 1;
+        }
+      }
+      final st = it.maker?.trim() ?? '';
+      if (st.isNotEmpty) {
+        studioCounts[st] = (studioCounts[st] ?? 0) + 1;
+      }
+    }
+
+    final topActresses = actressCounts.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final topStudios = studioCounts.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+
+    Widget statTile(String label, String value, Color accent, IconData icon) {
+      return Expanded(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+          decoration: BoxDecoration(
+            color: AppColors.card,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: accent.withValues(alpha: 0.35)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(icon, size: 18, color: accent),
+              const SizedBox(height: 6),
+              Text(
+                value,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+              Text(
+                label,
+                style: const TextStyle(
+                  color: AppColors.textSecondary,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    Widget buildRankSection(
+      String title,
+      List<MapEntry<String, int>> entries,
+      Color barColor,
+      BuildContext sheetCtx,
+    ) {
+      if (entries.isEmpty) return const SizedBox.shrink();
+      final top = entries.take(5).toList();
+      final maxVal = top.first.value;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SizedBox(height: 18),
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.8,
+              color: barColor,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: AppColors.card,
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: Column(
+              children: top.map((e) {
+                final ratio = maxVal > 0 ? e.value / maxVal : 0.0;
+                return InkWell(
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    setState(() {
+                      _selectedCustomListId = null;
+                      _selectedFilter = 'Todos';
+                      _listSearchController.text = e.key;
+                    });
+                  },
+                  borderRadius: BorderRadius.circular(10),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                e.key,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              '${e.value}',
+                              style: TextStyle(
+                                color: barColor,
+                                fontWeight: FontWeight.w900,
+                                fontSize: 13.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 5),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: LinearProgressIndicator(
+                            value: ratio,
+                            minHeight: 5,
+                            backgroundColor: AppColors.bg,
+                            color: barColor,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
+      );
+    }
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppColors.bg,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (sheetCtx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.78,
+        minChildSize: 0.45,
+        maxChildSize: 0.94,
+        builder: (_, scrollCtrl) => ListView(
+          controller: scrollCtrl,
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 32),
+          children: [
+            Center(
+              child: Container(
+                width: 44,
+                height: 5,
+                decoration: BoxDecoration(
+                  color: Colors.white24,
+                  borderRadius: BorderRadius.circular(3),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            const GradientText(
+              'Mis Estadísticas',
+              gradient: AppColors.headerTitleGradient,
+              style: TextStyle(
+                fontSize: 28,
+                fontWeight: FontWeight.w900,
+                fontStyle: FontStyle.italic,
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                statTile('Guardados', '$total', AppColors.pinkBright,
+                    Icons.video_library_rounded),
+                const SizedBox(width: 10),
+                statTile('Vistos', '$vistos', Colors.greenAccent,
+                    Icons.check_circle_rounded),
+                const SizedBox(width: 10),
+                statTile('Pendientes', '$pendientes', AppColors.orange,
+                    Icons.schedule_rounded),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                statTile('Viendo', '$viendo', Colors.lightBlueAccent,
+                    Icons.play_circle_filled_rounded),
+                const SizedBox(width: 10),
+                statTile('Favoritos', '$favoritos', Colors.redAccent,
+                    Icons.favorite_rounded),
+                const SizedBox(width: 10),
+                statTile('Offline', '$offlineCount', Colors.tealAccent,
+                    Icons.offline_pin_rounded),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: AppColors.card,
+                borderRadius: BorderRadius.circular(18),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.star_rounded, color: Colors.amber, size: 24),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      rated.isEmpty
+                          ? 'Aún no has calificado títulos con estrellas.'
+                          : 'Promedio de calificación: ${avgRating.toStringAsFixed(1)} / 5 (${rated.length} calificados)',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            buildRankSection(
+              'TOP ACTRICES EN TU LISTA (TOCA PARA FILTRAR)',
+              topActresses,
+              AppColors.pinkBright,
+              sheetCtx,
+            ),
+            buildRankSection(
+              'TOP ESTUDIOS EN TU LISTA (TOCA PARA FILTRAR)',
+              topStudios,
+              AppColors.orange,
+              sheetCtx,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // GESTOR DE DESCARGAS OFFLINE
+  // -------------------------------------------------------------------------
+  void _showDownloadsManagerSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppColors.bg,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (sheetCtx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.78,
+        minChildSize: 0.45,
+        maxChildSize: 0.94,
+        builder: (_, scrollCtrl) => ListenableBuilder(
+          listenable: DownloadManager.instance,
+          builder: (_, _) {
+            final list = DownloadManager.instance.downloads;
+            final totalBytes = list.fold<int>(
+              0,
+              (acc, d) => acc + (d.isCompleted ? d.bytesDownloaded : 0),
+            );
+
+            return Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 20, 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 44,
+                          height: 5,
+                          decoration: BoxDecoration(
+                            color: Colors.white24,
+                            borderRadius: BorderRadius.circular(3),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          const Expanded(
+                            child: GradientText(
+                              'Descargas Offline',
+                              gradient: AppColors.headerTitleGradient,
+                              style: TextStyle(
+                                fontSize: 26,
+                                fontWeight: FontWeight.w900,
+                                fontStyle: FontStyle.italic,
+                              ),
+                            ),
+                          ),
+                          if (totalBytes > 0)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: AppColors.card,
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                              child: Text(
+                                _formatBytes(totalBytes),
+                                style: const TextStyle(
+                                  color: Colors.greenAccent,
+                                  fontWeight: FontWeight.w900,
+                                  fontSize: 12.5,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: list.isEmpty
+                      ? const Center(
+                          child: Padding(
+                            padding: EdgeInsets.all(32),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                ScallopBadge(
+                                  size: 98,
+                                  gradient: AppColors.badgeGradient,
+                                  child: Icon(Icons.download_for_offline_rounded,
+                                      size: 42, color: Colors.white),
+                                ),
+                                SizedBox(height: 16),
+                                Text(
+                                  'Sin videos descargados',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 19,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                SizedBox(height: 8),
+                                Text(
+                                  'Abre cualquier ficha y toca "Descargar para ver sin internet" para guardarlo en tu teléfono.',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: AppColors.textSecondary,
+                                    fontSize: 14,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      : ListView.separated(
+                          controller: scrollCtrl,
+                          padding: const EdgeInsets.fromLTRB(18, 6, 18, 28),
+                          itemCount: list.length,
+                          separatorBuilder: (_, _) => const SizedBox(height: 10),
+                          itemBuilder: (_, idx) {
+                            final dl = list[idx];
+                            final pct = (dl.progress * 100).round();
+                            return Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: AppColors.card,
+                                borderRadius: BorderRadius.circular(18),
+                                border: Border.all(
+                                  color: dl.isCompleted
+                                      ? Colors.greenAccent.withValues(alpha: 0.35)
+                                      : (dl.isDownloading
+                                          ? AppColors.orange.withValues(alpha: 0.5)
+                                          : Colors.white10),
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(12),
+                                    child: SizedBox(
+                                      width: 82,
+                                      height: 54,
+                                      child: dl.thumbnail != null
+                                          ? JavNetworkImage(imageUrl: dl.thumbnail!)
+                                          : Container(
+                                              color: AppColors.cardElevated,
+                                              child: const Icon(Icons.movie_rounded,
+                                                  color: Colors.white38),
+                                            ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          dl.code,
+                                          style: const TextStyle(
+                                            color: AppColors.pinkBright,
+                                            fontWeight: FontWeight.w900,
+                                            fontSize: 13.5,
+                                          ),
+                                        ),
+                                        Text(
+                                          dl.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontWeight: FontWeight.w700,
+                                            fontSize: 12.5,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 5),
+                                        if (dl.isDownloading) ...[
+                                          ClipRRect(
+                                            borderRadius: BorderRadius.circular(4),
+                                            child: LinearProgressIndicator(
+                                              value:
+                                                  dl.progress > 0 ? dl.progress : null,
+                                              minHeight: 5,
+                                              backgroundColor: AppColors.bg,
+                                              color: AppColors.orange,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 3),
+                                          Text(
+                                            'Descargando $pct% • ${_formatBytes(dl.bytesDownloaded)}',
+                                            style: const TextStyle(
+                                              color: AppColors.orange,
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ] else if (dl.isCompleted)
+                                          Text(
+                                            '✓ Listo Offline • ${_formatBytes(dl.bytesDownloaded)} (${dl.serverName})',
+                                            style: const TextStyle(
+                                              color: Colors.greenAccent,
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w800,
+                                            ),
+                                          )
+                                        else
+                                          Text(
+                                            dl.errorMessage ?? 'Descarga detenida',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: Colors.redAccent,
+                                              fontSize: 11.5,
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                  if (dl.isCompleted)
+                                    IconButton(
+                                      tooltip: 'Reproducir Offline',
+                                      icon: const Icon(
+                                        Icons.play_circle_fill_rounded,
+                                        color: Colors.greenAccent,
+                                        size: 32,
+                                      ),
+                                      onPressed: () {
+                                        Navigator.pop(sheetCtx);
+                                        final item = dl.toJavItem() ??
+                                            JavItem(
+                                              postId: dl.code,
+                                              code: dl.code,
+                                              title: dl.title,
+                                              url: '',
+                                              thumbnail: dl.thumbnail,
+                                            );
+                                        _syncItemState(item);
+                                        Navigator.push(
+                                          context,
+                                          MaterialPageRoute(
+                                            builder: (_) => NativeVideoPlayerScreen(
+                                              item: item,
+                                              localFilePath: dl.filePath,
+                                              onProgressUpdate: (posMs, durMs,
+                                                      {autoStatus, serverName}) =>
+                                                  _updatePlaybackProgress(
+                                                item,
+                                                posMs,
+                                                durMs,
+                                                autoStatus: autoStatus,
+                                                serverName: serverName,
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      },
+                                    )
+                                  else if (dl.isDownloading)
+                                    IconButton(
+                                      tooltip: 'Cancelar',
+                                      icon: const Icon(Icons.stop_circle_rounded,
+                                          color: Colors.redAccent),
+                                      onPressed: () =>
+                                          DownloadManager.instance.cancelDownload(dl.code),
+                                    ),
+                                  IconButton(
+                                    tooltip: 'Eliminar',
+                                    icon: const Icon(Icons.delete_outline_rounded,
+                                        color: Colors.white54),
+                                    onPressed: () =>
+                                        DownloadManager.instance.deleteDownload(dl.code),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -2626,51 +3960,104 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
                 color: AppColors.card,
                 borderRadius: BorderRadius.circular(26),
               ),
-              child: Row(
+              child: Column(
                 children: [
-                  const ScallopBadge(
-                    size: 52,
-                    color: AppColors.amberBrown,
-                    child: Icon(
-                      Icons.fingerprint_rounded,
-                      color: AppColors.amberIcon,
-                      size: 28,
-                    ),
-                  ),
-                  const SizedBox(width: 16),
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Bloquear KyouCodeJ',
-                          style: TextStyle(
-                            fontSize: 17,
-                            fontWeight: FontWeight.w800,
-                            color: Colors.white,
-                          ),
+                  Row(
+                    children: [
+                      const ScallopBadge(
+                        size: 52,
+                        color: AppColors.amberBrown,
+                        child: Icon(
+                          Icons.fingerprint_rounded,
+                          color: AppColors.amberIcon,
+                          size: 28,
                         ),
-                        SizedBox(height: 4),
-                        Text(
-                          'Pide tu huella, rostro, PIN o patrón al abrir y oculta la app en recientes',
-                          style: TextStyle(
-                            fontSize: 14,
-                            height: 1.35,
-                            fontWeight: FontWeight.w500,
-                            color: AppColors.textSecondary,
-                          ),
+                      ),
+                      const SizedBox(width: 16),
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Bloquear KyouCodeJ',
+                              style: TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.white,
+                              ),
+                            ),
+                            SizedBox(height: 4),
+                            Text(
+                              'Pide tu huella, rostro, PIN o patrón al abrir y oculta la app en recientes',
+                              style: TextStyle(
+                                fontSize: 14,
+                                height: 1.35,
+                                fontWeight: FontWeight.w500,
+                                color: AppColors.textSecondary,
+                              ),
+                            ),
+                          ],
                         ),
-                      ],
-                    ),
+                      ),
+                      const SizedBox(width: 12),
+                      Switch(
+                        value: _lockEnabled,
+                        onChanged: _toggleLock,
+                        activeThumbColor: Colors.white,
+                        activeTrackColor: AppColors.pink,
+                        inactiveThumbColor: const Color(0xFF968CB2),
+                        inactiveTrackColor: const Color(0xFF2B2142),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 12),
-                  Switch(
-                    value: _lockEnabled,
-                    onChanged: _toggleLock,
-                    activeThumbColor: Colors.white,
-                    activeTrackColor: AppColors.pink,
-                    inactiveThumbColor: const Color(0xFF968CB2),
-                    inactiveTrackColor: const Color(0xFF2B2142),
+                  const Divider(color: Colors.white12, height: 28),
+                  Row(
+                    children: [
+                      const ScallopBadge(
+                        size: 52,
+                        color: Color(0xFF3A2D12),
+                        child: Icon(
+                          Icons.edit_note_rounded,
+                          color: Colors.amberAccent,
+                          size: 28,
+                        ),
+                      ),
+                      const SizedBox(width: 16),
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Modo Discreto (Ícono "Notas")',
+                              style: TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.white,
+                              ),
+                            ),
+                            SizedBox(height: 4),
+                            Text(
+                              'Camufla el ícono y el nombre de la app como "Notas" en tu launcher',
+                              style: TextStyle(
+                                fontSize: 14,
+                                height: 1.35,
+                                fontWeight: FontWeight.w500,
+                                color: AppColors.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Switch(
+                        value: _discreetMode,
+                        onChanged: _toggleDiscreetMode,
+                        activeThumbColor: Colors.white,
+                        activeTrackColor: AppColors.pink,
+                        inactiveThumbColor: const Color(0xFF968CB2),
+                        inactiveTrackColor: const Color(0xFF2B2142),
+                      ),
+                    ],
                   ),
                 ],
               ),

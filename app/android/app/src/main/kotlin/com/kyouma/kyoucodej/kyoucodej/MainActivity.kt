@@ -1,6 +1,7 @@
 package com.kyouma.kyoucodej.kyoucodej
 
 import android.app.PictureInPictureParams
+import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -128,7 +129,7 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
 
-        // 2. Privacy Channel (FLAG_SECURE when app lock is enabled)
+        // 2. Privacy Channel (FLAG_SECURE + Discreet Launcher Icon Toggle)
         MethodChannel(messenger, PRIVACY_CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "setSecureFlag" -> {
@@ -141,6 +142,57 @@ class MainActivity : FlutterFragmentActivity() {
                         }
                     }
                     result.success(true)
+                }
+                "setDiscreetMode" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    try {
+                        val pm = applicationContext.packageManager
+                        val defaultAlias = ComponentName(
+                            applicationContext.packageName,
+                            "${applicationContext.packageName}.MainActivityDefault"
+                        )
+                        val discreetAlias = ComponentName(
+                            applicationContext.packageName,
+                            "${applicationContext.packageName}.MainActivityDiscreet"
+                        )
+                        if (enabled) {
+                            pm.setComponentEnabledSetting(
+                                discreetAlias,
+                                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                                PackageManager.DONT_KILL_APP
+                            )
+                            pm.setComponentEnabledSetting(
+                                defaultAlias,
+                                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                                PackageManager.DONT_KILL_APP
+                            )
+                        } else {
+                            pm.setComponentEnabledSetting(
+                                defaultAlias,
+                                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                                PackageManager.DONT_KILL_APP
+                            )
+                            pm.setComponentEnabledSetting(
+                                discreetAlias,
+                                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                                PackageManager.DONT_KILL_APP
+                            )
+                        }
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("DISCREET_ERROR", e.message, null)
+                    }
+                }
+                "getDownloadsDir" -> {
+                    try {
+                        val baseDir = applicationContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+                            ?: applicationContext.filesDir
+                        val dlDir = File(baseDir, "KyouCodeJ_Offline")
+                        if (!dlDir.exists()) dlDir.mkdirs()
+                        result.success(dlDir.absolutePath)
+                    } catch (e: Exception) {
+                        result.error("DL_DIR_ERROR", e.message, null)
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -271,12 +323,12 @@ class MainActivity : FlutterFragmentActivity() {
                     } catch (_: Exception) {
                         null
                     }
-                    val versionName = pInfo?.versionName ?: "2.1.0"
+                    val versionName = pInfo?.versionName ?: "2.2.0"
                     val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        pInfo?.longVersionCode ?: 4L
+                        pInfo?.longVersionCode ?: 5L
                     } else {
                         @Suppress("DEPRECATION")
-                        (pInfo?.versionCode ?: 4).toLong()
+                        (pInfo?.versionCode ?: 5).toLong()
                     }
                     result.success(
                         mapOf(

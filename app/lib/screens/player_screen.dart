@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -27,6 +28,7 @@ class NativeVideoPlayerScreen extends StatefulWidget {
   final JavItem item;
   final List<StreamOption> streams;
   final int initialIndex;
+  final String? localFilePath;
   final void Function(
     int positionMs,
     int durationMs, {
@@ -38,8 +40,9 @@ class NativeVideoPlayerScreen extends StatefulWidget {
   const NativeVideoPlayerScreen({
     super.key,
     required this.item,
-    required this.streams,
+    this.streams = const [],
     this.initialIndex = 0,
+    this.localFilePath,
     this.onProgressUpdate,
     this.onSelectRelated,
   });
@@ -51,6 +54,9 @@ class NativeVideoPlayerScreen extends StatefulWidget {
 class _NativeVideoPlayerScreenState extends State<NativeVideoPlayerScreen>
     with WidgetsBindingObserver {
   static bool _globalPrefersProxy = false;
+
+  bool get _isOffline =>
+      widget.localFilePath != null && widget.localFilePath!.isNotEmpty;
 
   VideoPlayerController? _controller;
   late int _currentServerIndex;
@@ -142,7 +148,11 @@ class _NativeVideoPlayerScreenState extends State<NativeVideoPlayerScreen>
     ]);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
 
-    _startAutoHopper();
+    if (_isOffline) {
+      _startOfflinePlayback();
+    } else {
+      _startAutoHopper();
+    }
   }
 
   @override
@@ -199,6 +209,13 @@ class _NativeVideoPlayerScreenState extends State<NativeVideoPlayerScreen>
     if (_controller!.value.hasError) {
       _bufferingWatchdog?.cancel();
       _bufferingWatchdog = null;
+      if (_isOffline) {
+        setState(() {
+          _isLoading = false;
+          _errorMessage = 'Error al reproducir el archivo descargado.';
+        });
+        return;
+      }
       _serverBadges[_currentServerIndex] = '✗';
       final next = _nextUntriedIndex(_currentServerIndex);
       if (next != null) {
@@ -233,7 +250,7 @@ class _NativeVideoPlayerScreenState extends State<NativeVideoPlayerScreen>
     }
 
     // Buffering watchdog (45s stalled at 0s -> failover automatically!)
-    if (_controller!.value.isBuffering && pos == Duration.zero) {
+    if (!_isOffline && _controller!.value.isBuffering && pos == Duration.zero) {
       _bufferingWatchdog ??= Timer(const Duration(seconds: 45), () {
         if (!mounted || _controller == null) return;
         if (_controller!.value.isBuffering && _controller!.value.position == Duration.zero) {
@@ -268,7 +285,9 @@ class _NativeVideoPlayerScreenState extends State<NativeVideoPlayerScreen>
       autoStatus = WatchStatus.viendo;
     }
 
-    final srvName = (widget.streams.isNotEmpty && _currentServerIndex < widget.streams.length)
+    final srvName = (!_isOffline &&
+            widget.streams.isNotEmpty &&
+            _currentServerIndex < widget.streams.length)
         ? widget.streams[_currentServerIndex].name
         : null;
 
@@ -282,6 +301,64 @@ class _NativeVideoPlayerScreenState extends State<NativeVideoPlayerScreen>
       autoStatus: autoStatus,
       serverName: srvName,
     );
+  }
+
+  Future<void> _startOfflinePlayback() async {
+    if (!mounted) return;
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+      _statusMessage = 'Abriendo descarga offline...';
+    });
+
+    try {
+      final f = File(widget.localFilePath!);
+      if (!await f.exists()) {
+        throw Exception('El archivo descargado ya no existe en el almacenamiento.');
+      }
+
+      if (_controller != null) {
+        _controller!.removeListener(_videoListener);
+        await _controller!.pause();
+        await _controller!.dispose();
+        _controller = null;
+      }
+
+      final newController = VideoPlayerController.file(
+        f,
+        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+      );
+      await newController.initialize().timeout(const Duration(seconds: 15));
+
+      if (!mounted) {
+        newController.dispose();
+        return;
+      }
+
+      _controller = newController;
+      _controller!.addListener(_videoListener);
+      await _controller!.setPlaybackSpeed(_playbackSpeed);
+      await _controller!.play();
+
+      final seekTo = _pendingResumePosition;
+      if (seekTo != null &&
+          seekTo > Duration.zero &&
+          seekTo < _controller!.value.duration) {
+        await _controller!.seekTo(seekTo);
+      }
+      _pendingResumePosition = null;
+
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _startHideTimer();
+      _saveProgress();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _errorMessage = e.toString().replaceFirst('Exception: ', '');
+      });
+    }
   }
 
   void _startAutoHopper() {
@@ -1522,19 +1599,20 @@ class _NativeVideoPlayerScreenState extends State<NativeVideoPlayerScreen>
                                 ),
                                 icon: const Icon(Icons.refresh_rounded),
                                 label: const Text('Reintentar'),
-                                onPressed: _startAutoHopper,
+                                onPressed: _isOffline ? _startOfflinePlayback : _startAutoHopper,
                               ),
-                              OutlinedButton.icon(
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.white,
-                                  side: const BorderSide(color: AppColors.orange),
-                                  shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(20)),
+                              if (!_isOffline)
+                                OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: Colors.white,
+                                    side: const BorderSide(color: AppColors.orange),
+                                    shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(20)),
+                                  ),
+                                  icon: const Icon(Icons.dns_rounded),
+                                  label: const Text('Elegir servidor'),
+                                  onPressed: _showServersAndQualityModal,
                                 ),
-                                icon: const Icon(Icons.dns_rounded),
-                                label: const Text('Elegir servidor'),
-                                onPressed: _showServersAndQualityModal,
-                              ),
                               TextButton(
                                 onPressed: () => Navigator.pop(context),
                                 child: const Text('Salir',
@@ -1631,11 +1709,39 @@ class _NativeVideoPlayerScreenState extends State<NativeVideoPlayerScreen>
                                     ],
                                   ),
                                 ),
-                                IconButton(
-                                  icon: const Icon(Icons.cast_rounded, color: Colors.white),
-                                  tooltip: 'Transmitir / Externo',
-                                  onPressed: _showCastMenu,
-                                ),
+                                if (_isOffline)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 5),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF14532D).withValues(alpha: 0.9),
+                                      borderRadius: BorderRadius.circular(14),
+                                      border: Border.all(
+                                          color: Colors.greenAccent.withValues(alpha: 0.6)),
+                                    ),
+                                    child: const Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.offline_pin_rounded,
+                                            color: Colors.greenAccent, size: 15),
+                                        SizedBox(width: 5),
+                                        Text(
+                                          'OFFLINE',
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w900,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  )
+                                else
+                                  IconButton(
+                                    icon: const Icon(Icons.cast_rounded, color: Colors.white),
+                                    tooltip: 'Transmitir / Externo',
+                                    onPressed: _showCastMenu,
+                                  ),
                               ],
                             ),
                           ),
@@ -1853,34 +1959,36 @@ class _NativeVideoPlayerScreenState extends State<NativeVideoPlayerScreen>
                                           ),
                                           const SizedBox(width: 6),
                                         ],
-                                        InkWell(
-                                          onTap: _showServersAndQualityModal,
-                                          borderRadius: BorderRadius.circular(16),
-                                          child: Container(
-                                            padding: const EdgeInsets.symmetric(
-                                                horizontal: 10, vertical: 6),
-                                            decoration: BoxDecoration(
-                                              color: Colors.white12,
-                                              borderRadius: BorderRadius.circular(16),
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                const Icon(Icons.dns_rounded,
-                                                    color: AppColors.pinkBright, size: 16),
-                                                const SizedBox(width: 6),
-                                                Text(
-                                                  '$activeSrvName • $_selectedQualityLabel',
-                                                  style: const TextStyle(
-                                                      color: Colors.white,
-                                                      fontSize: 12,
-                                                      fontWeight: FontWeight.w800),
-                                                ),
-                                              ],
+                                        if (!_isOffline) ...[
+                                          InkWell(
+                                            onTap: _showServersAndQualityModal,
+                                            borderRadius: BorderRadius.circular(16),
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                  horizontal: 10, vertical: 6),
+                                              decoration: BoxDecoration(
+                                                color: Colors.white12,
+                                                borderRadius: BorderRadius.circular(16),
+                                              ),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  const Icon(Icons.dns_rounded,
+                                                      color: AppColors.pinkBright, size: 16),
+                                                  const SizedBox(width: 6),
+                                                  Text(
+                                                    '$activeSrvName • $_selectedQualityLabel',
+                                                    style: const TextStyle(
+                                                        color: Colors.white,
+                                                        fontSize: 12,
+                                                        fontWeight: FontWeight.w800),
+                                                  ),
+                                                ],
+                                              ),
                                             ),
                                           ),
-                                        ),
-                                        const SizedBox(width: 4),
+                                          const SizedBox(width: 4),
+                                        ],
                                         IconButton(
                                           icon: const Icon(
                                               Icons.picture_in_picture_alt_rounded,

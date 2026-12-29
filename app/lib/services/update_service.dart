@@ -26,8 +26,8 @@ class UpdateService {
       MethodChannel('com.kyouma.kyoucodej/updater');
 
   static const String githubRepo = 'HououinKyoumaa/KyouJavs';
-  static String currentAppVersion = '2.1.0';
-  static int currentBuildNumber = 4;
+  static String currentAppVersion = '2.2.0';
+  static int currentBuildNumber = 5;
 
   static Future<String> getAppVersion() async {
     try {
@@ -44,15 +44,78 @@ class UpdateService {
     return currentAppVersion;
   }
 
-  /// Checks HououinKyoumaa/KyouJavs (update.json first, then GitHub Releases API)
+  /// Instant zero-lag OTA update check:
+  /// 1. Checks GitHub Releases API FIRST (reflects new releases immediately without CDN delay!)
+  /// 2. Also checks cache-busted update.json (?t=timestamp) for build_number bumps or direct overrides
   static Future<UpdateInfo?> checkForUpdate() async {
     final installed = await getAppVersion();
+    final ts = DateTime.now().millisecondsSinceEpoch;
 
-    // 1. Check update.json on main branch (fastest & direct developer control)
+    // 1. PRIORITY: GitHub Releases API (zero CDN lag!)
     try {
-      const jsonUrl =
-          'https://raw.githubusercontent.com/$githubRepo/main/update.json';
-      final res = await http.get(Uri.parse(jsonUrl)).timeout(const Duration(seconds: 8));
+      final releaseUri =
+          Uri.parse('https://api.github.com/repos/$githubRepo/releases/latest?t=$ts');
+      final res = await http.get(
+        releaseUri,
+        headers: const {
+          'Accept': 'application/vnd.github.v3+json',
+          'User-Agent': 'KyouCodeJ-App',
+          'Cache-Control': 'no-cache',
+        },
+      ).timeout(const Duration(seconds: 9));
+
+      if (res.statusCode == 200) {
+        final data = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+        final tagName =
+            (data['tag_name'] ?? '').toString().replaceFirst('v', '').trim();
+        final bodyNotes = (data['body'] ?? '').toString();
+        final assets = (data['assets'] as List<dynamic>?) ?? [];
+
+        String? downloadUrl;
+        int? fileSize;
+
+        for (final asset in assets) {
+          final name = (asset['name'] ?? '').toString().toLowerCase();
+          if (name.endsWith('.apk') && (name.contains('kyoucodej') || name.contains('arm64'))) {
+            downloadUrl = (asset['browser_download_url'] ?? '').toString();
+            fileSize = asset['size'] as int?;
+            break;
+          }
+        }
+        if (downloadUrl == null) {
+          for (final asset in assets) {
+            final name = (asset['name'] ?? '').toString().toLowerCase();
+            if (name.endsWith('.apk')) {
+              downloadUrl = (asset['browser_download_url'] ?? '').toString();
+              fileSize = asset['size'] as int?;
+              break;
+            }
+          }
+        }
+
+        if (tagName.isNotEmpty &&
+            downloadUrl != null &&
+            _isNewer(tagName, installed)) {
+          return UpdateInfo(
+            version: tagName,
+            releaseNotes:
+                bodyNotes.isNotEmpty ? bodyNotes : 'Mejoras y correcciones generales.',
+            downloadUrl: downloadUrl,
+            fileSize: fileSize,
+            source: 'github_release',
+          );
+        }
+      }
+    } catch (_) {}
+
+    // 2. Fallback / build_number check: cache-busted update.json on main
+    try {
+      final jsonUrl =
+          'https://raw.githubusercontent.com/$githubRepo/main/update.json?t=$ts';
+      final res = await http.get(
+        Uri.parse(jsonUrl),
+        headers: const {'Cache-Control': 'no-cache', 'Pragma': 'no-cache'},
+      ).timeout(const Duration(seconds: 8));
       if (res.statusCode == 200) {
         final data = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
         final version = (data['version'] ?? data['tag_name'] ?? '')
@@ -82,66 +145,7 @@ class UpdateService {
               fileSize: size,
               source: 'update_json',
             );
-          } else {
-            return null;
           }
-        }
-      }
-    } catch (_) {}
-
-    // 2. Fallback: GitHub Releases API
-    try {
-      final releaseUri =
-          Uri.parse('https://api.github.com/repos/$githubRepo/releases/latest');
-      final res = await http.get(
-        releaseUri,
-        headers: const {
-          'Accept': 'application/vnd.github.v3+json',
-          'User-Agent': 'KyouCodeJ-App',
-        },
-      ).timeout(const Duration(seconds: 10));
-
-      if (res.statusCode == 200) {
-        final data = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
-        final tagName =
-            (data['tag_name'] ?? '').toString().replaceFirst('v', '').trim();
-        final bodyNotes = (data['body'] ?? '').toString();
-        final assets = (data['assets'] as List<dynamic>?) ?? [];
-
-        String? downloadUrl;
-        int? fileSize;
-
-        // Prefer arm64-v8a or KyouCodeJ.apk
-        for (final asset in assets) {
-          final name = (asset['name'] ?? '').toString().toLowerCase();
-          if (name.endsWith('.apk') && (name.contains('arm64') || name.contains('kyoucodej'))) {
-            downloadUrl = (asset['browser_download_url'] ?? '').toString();
-            fileSize = asset['size'] as int?;
-            break;
-          }
-        }
-        if (downloadUrl == null) {
-          for (final asset in assets) {
-            final name = (asset['name'] ?? '').toString().toLowerCase();
-            if (name.endsWith('.apk')) {
-              downloadUrl = (asset['browser_download_url'] ?? '').toString();
-              fileSize = asset['size'] as int?;
-              break;
-            }
-          }
-        }
-
-        if (tagName.isNotEmpty &&
-            downloadUrl != null &&
-            _isNewer(tagName, installed)) {
-          return UpdateInfo(
-            version: tagName,
-            releaseNotes:
-                bodyNotes.isNotEmpty ? bodyNotes : 'Mejoras y correcciones generales.',
-            downloadUrl: downloadUrl,
-            fileSize: fileSize,
-            source: 'github_release',
-          );
         }
       }
     } catch (_) {}

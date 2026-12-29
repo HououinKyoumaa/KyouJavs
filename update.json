@@ -1,7 +1,7 @@
 {
-  "version": "2.1.0",
-  "build_number": 4,
-  "file_size": 21504280,
-  "apk_url": "https://github.com/HououinKyoumaa/KyouJavs/releases/download/v2.1.0/KyouCodeJ.apk",
-  "release_notes": "KyouCodeJ v2.1.0:\n• Nuevo reproductor nativo Fullscreen horizontal estilo KyouPelis (sin Chewie)\n• Gestos avanzados: doble toque acumulativo (±10s/±20s), mantener presionado para 2.0x temporal, pellizco (Pinch-to-Zoom), brillo/volumen por deslizamiento y candado táctil\n• Auto-Hopper inteligente con Watchdog de buffering (45s), cambio de aspecto (Original/Pantalla completa/Estirado), globo de tiempo al arrastrar y modal de Relacionados dentro del reproductor\n• Cast DLNA Pro con Proxy HTTP local en el teléfono + Servicio en 2do plano (WakeLock/WifiLock) + integración con Web Video Caster y VLC/MX Player\n• Carrusel 'Continuar viendo' en Inicio con reanudación directa en 1 toque y memoria del último servidor\n• Servidor preferido, gestión de caché de portadas e historial en Ajustes, y volver arriba al tocar la pestaña activa"
+  "version": "2.2.0",
+  "build_number": 5,
+  "file_size": 21704216,
+  "apk_url": "https://github.com/HououinKyoumaa/KyouJavs/releases/download/v2.2.0/KyouCodeJ.apk",
+  "release_notes": "KyouCodeJ v2.2.0:\n• Pre-resolución en segundo plano: al abrir una ficha, tu servidor preferido se resuelve silenciosamente para reproducir al instante (⚡ Listo)\n• Descargas Offline y Gestor de Descargas: descarga videos (.mp4 y HLS .m3u8) directo en el teléfono y reprodúcelos sin internet en el reproductor nativo\n• Seguir Actrices y Estudios + nueva pestaña 'SIGUIENDO' en Inicio con todos sus lanzamientos recientes\n• Colecciones / Listas personalizadas en 'Mi lista' (crea, renombra, elimina y organiza tus títulos en carpetas propias)\n• Ruleta '¿Qué veo hoy?' para elegir al azar de tus Pendientes\n• Mini Estadísticas en 'Mi lista' con contadores, promedio de estrellas y Top 5 Actrices y Estudios interactivos\n• Modo Discreto en Ajustes → Privacidad: camufla el ícono y nombre de la app como 'Notas'\n• Actualizador OTA sin retraso de caché (consulta la API de GitHub Releases primero)"
 }

@@ -2,6 +2,12 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../models/jav_item.dart';
 
+class _CachedStreamEntry {
+  final Map<String, dynamic> data;
+  final int timestampMs;
+  const _CachedStreamEntry(this.data, this.timestampMs);
+}
+
 class GuruApiService {
   static const List<String> baseUrls = [
     'https://hououin-pi.tailcbb698.ts.net/guru',
@@ -13,12 +19,15 @@ class GuruApiService {
   static final http.Client _client = http.Client();
   static final Map<String, JavItem> _detailMemCache = {};
   static final Map<String, PaginatedResponse> _browseMemCache = {};
+  static final Map<String, _CachedStreamEntry> _streamResolveCache = {};
+  static final Map<String, Future<Map<String, dynamic>>> _inFlightResolves = {};
 
   static String get activeBase => _activeBase;
 
   static Future<void> clearMemoryCache() async {
     _detailMemCache.clear();
     _browseMemCache.clear();
+    _streamResolveCache.clear();
   }
 
   static String proxyImageUrl(String rawUrl) {
@@ -56,7 +65,6 @@ class GuruApiService {
         .map((e) => JavItem.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList();
 
-    // Background prefetch: if exact single code match, warm its detail immediately!
     if (results.length == 1 && results.first.url.isNotEmpty) {
       prefetchDetail(results.first.url);
     }
@@ -164,7 +172,60 @@ class GuruApiService {
         .toList();
   }
 
+  /// Silently pre-resolves a stream server in the background while the user reads the ficha!
+  /// When they tap Play, `resolveStream` returns instantly from memory cache (or awaits the in-flight call).
+  static void preResolveStream({
+    required String iframeUrl,
+    required String postUrl,
+  }) {
+    if (iframeUrl.isEmpty) return;
+    final cached = _streamResolveCache[iframeUrl];
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (cached != null && (now - cached.timestampMs) < 8 * 60 * 1000) return;
+    if (_inFlightResolves.containsKey(iframeUrl)) return;
+
+    resolveStream(iframeUrl: iframeUrl, postUrl: postUrl).catchError((_) => <String, dynamic>{});
+  }
+
+  static bool isStreamPreResolved(String iframeUrl) {
+    final cached = _streamResolveCache[iframeUrl];
+    if (cached == null) return false;
+    final ageMs = DateTime.now().millisecondsSinceEpoch - cached.timestampMs;
+    return ageMs < 8 * 60 * 1000 && cached.data['ok'] == true;
+  }
+
   static Future<Map<String, dynamic>> resolveStream({
+    required String iframeUrl,
+    required String postUrl,
+    bool forceRefresh = false,
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!forceRefresh) {
+      final cached = _streamResolveCache[iframeUrl];
+      if (cached != null && (now - cached.timestampMs) < 8 * 60 * 1000) {
+        return Map<String, dynamic>.from(cached.data);
+      }
+      final inflight = _inFlightResolves[iframeUrl];
+      if (inflight != null) {
+        return Map<String, dynamic>.from(await inflight);
+      }
+    }
+
+    final future = _resolveStreamNetwork(iframeUrl: iframeUrl, postUrl: postUrl);
+    _inFlightResolves[iframeUrl] = future;
+    try {
+      final data = await future;
+      if (data['ok'] == true) {
+        _streamResolveCache[iframeUrl] =
+            _CachedStreamEntry(Map<String, dynamic>.from(data), DateTime.now().millisecondsSinceEpoch);
+      }
+      return data;
+    } finally {
+      _inFlightResolves.remove(iframeUrl);
+    }
+  }
+
+  static Future<Map<String, dynamic>> _resolveStreamNetwork({
     required String iframeUrl,
     required String postUrl,
   }) async {

@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../models/jav_item.dart';
 import '../services/api_service.dart';
+import '../services/database_service.dart';
+import '../services/download_manager.dart';
 import '../theme/app_colors.dart';
 import '../widgets/common_widgets.dart';
 import 'cover_viewer_screen.dart';
@@ -43,6 +45,12 @@ void showJavDetailSheet({
   required JavItem item,
   required String heroTag,
   String? preferredServer,
+  required Set<String> followedPaths,
+  required Future<void> Function(FilterLink link, String type) onToggleFollow,
+  required List<CustomListModel> customLists,
+  required Map<int, Set<String>> customListMemberships,
+  required Future<void> Function(int listId, JavItem item, bool include) onToggleCustomList,
+  required Future<CustomListModel?> Function(String name) onCreateCustomList,
   required void Function(JavItem item, WatchStatus newStatus, {bool? favorite}) onUpdateStatus,
   required void Function(JavItem item, {int? rating, String? notes}) onUpdateMeta,
   required void Function(
@@ -66,9 +74,32 @@ void showJavDetailSheet({
     ),
     builder: (modalContext) {
       bool startedFetch = false;
+      bool startedPreResolve = false;
 
       return StatefulBuilder(
         builder: (context, setModalState) {
+          void triggerBackgroundPreResolve() {
+            if (startedPreResolve || item.streams.isEmpty) return;
+            startedPreResolve = true;
+            final idx = resolvePreferredServerIndex(
+              item.streams,
+              preferredServer: preferredServer,
+              lastServerName: item.lastServerName,
+            );
+            final target = item.streams[idx];
+            GuruApiService.preResolveStream(
+              iframeUrl: target.iframeUrl,
+              postUrl: item.url,
+            );
+            // Poll once shortly to light up the "Listo" badge when pre-resolution finishes
+            Future.delayed(const Duration(seconds: 3), () {
+              if (context.mounted) setModalState(() {});
+            });
+            Future.delayed(const Duration(seconds: 7), () {
+              if (context.mounted) setModalState(() {});
+            });
+          }
+
           if (!startedFetch && !item.detailsLoaded && item.url.isNotEmpty) {
             startedFetch = true;
             GuruApiService.fetchDetail(item.url).then((detailItem) {
@@ -76,11 +107,14 @@ void showJavDetailSheet({
               if (context.mounted) {
                 setModalState(() => isFetchingDetail = false);
               }
+              triggerBackgroundPreResolve();
             }).catchError((_) {
               if (context.mounted) {
                 setModalState(() => isFetchingDetail = false);
               }
             });
+          } else if (item.detailsLoaded && item.streams.isNotEmpty) {
+            triggerBackgroundPreResolve();
           }
 
           void copyText(String val, String label) {
@@ -94,6 +128,336 @@ void showJavDetailSheet({
                   '$label copiado: $val',
                   style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
                 ),
+              ),
+            );
+          }
+
+          void launchOfflinePlayer(String localFilePath) {
+            Navigator.push(
+              rootContext,
+              MaterialPageRoute(
+                builder: (_) => NativeVideoPlayerScreen(
+                  item: item,
+                  localFilePath: localFilePath,
+                  onProgressUpdate: (posMs, durMs, {autoStatus, serverName}) {
+                    onUpdateProgress(
+                      item,
+                      posMs,
+                      durMs,
+                      autoStatus: autoStatus,
+                      serverName: serverName,
+                    );
+                    if (context.mounted) setModalState(() {});
+                  },
+                  onSelectRelated: (rel) {
+                    if (modalContext.mounted) Navigator.pop(modalContext);
+                    onOpenRelated(rel);
+                  },
+                ),
+              ),
+            );
+          }
+
+          void openDownloadServerPicker() {
+            if (item.streams.isEmpty) {
+              ScaffoldMessenger.of(rootContext).showSnackBar(
+                const SnackBar(
+                  backgroundColor: AppColors.card,
+                  behavior: SnackBarBehavior.floating,
+                  content: Text('No hay servidores disponibles para descargar.'),
+                ),
+              );
+              return;
+            }
+            if (item.streams.length == 1) {
+              DownloadManager.instance.startDownload(
+                item: item,
+                streamOption: item.streams.first,
+              );
+              return;
+            }
+            final prefIdx = resolvePreferredServerIndex(
+              item.streams,
+              preferredServer: preferredServer,
+              lastServerName: item.lastServerName,
+            );
+            showModalBottomSheet(
+              context: rootContext,
+              backgroundColor: AppColors.bg,
+              shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+              ),
+              builder: (dlCtx) => SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 44,
+                            height: 5,
+                            decoration: BoxDecoration(
+                              color: Colors.white24,
+                              borderRadius: BorderRadius.circular(3),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: [
+                            const Icon(Icons.download_for_offline_rounded,
+                                color: AppColors.orange, size: 26),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                'Descargar Offline • ${item.code}',
+                                style: const TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w900,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          'Elige el servidor desde el cual descargar el video al almacenamiento privado de KyouCodeJ:',
+                          style: TextStyle(fontSize: 13, color: AppColors.textSecondary),
+                        ),
+                        const SizedBox(height: 14),
+                        ...List.generate(item.streams.length, (idx) {
+                          final st = item.streams[idx];
+                          final isPre = GuruApiService.isStreamPreResolved(st.iframeUrl);
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 9),
+                            child: ListTile(
+                              tileColor: AppColors.card,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(16),
+                                side: BorderSide(
+                                  color: idx == prefIdx
+                                      ? AppColors.orange.withValues(alpha: 0.65)
+                                      : Colors.white10,
+                                ),
+                              ),
+                              leading: const Icon(Icons.download_rounded,
+                                  color: AppColors.orange),
+                              title: Text(
+                                st.name,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              subtitle: Text(
+                                isPre
+                                    ? '⚡ Pre-resuelto • Descarga rápida'
+                                    : (idx == prefIdx
+                                        ? 'Servidor recomendado'
+                                        : 'Opción ${idx + 1}'),
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: isPre
+                                      ? Colors.greenAccent
+                                      : AppColors.textSecondary,
+                                ),
+                              ),
+                              trailing: const Icon(Icons.arrow_forward_ios_rounded,
+                                  size: 15, color: Colors.white54),
+                              onTap: () {
+                                Navigator.pop(dlCtx);
+                                DownloadManager.instance.startDownload(
+                                  item: item,
+                                  streamOption: st,
+                                );
+                              },
+                            ),
+                          );
+                        }),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          void openCollectionsPicker() {
+            showModalBottomSheet(
+              context: rootContext,
+              backgroundColor: AppColors.bg,
+              isScrollControlled: true,
+              shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+              ),
+              builder: (colCtx) => StatefulBuilder(
+                builder: (cCtx, setColState) {
+                  final codeKey = item.code.toUpperCase();
+                  return SafeArea(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Center(
+                            child: Container(
+                              width: 44,
+                              height: 5,
+                              decoration: BoxDecoration(
+                                color: Colors.white24,
+                                borderRadius: BorderRadius.circular(3),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          Row(
+                            children: [
+                              const Icon(Icons.collections_bookmark_rounded,
+                                  color: AppColors.pinkBright, size: 24),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  'Colecciones • ${item.code}',
+                                  style: const TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w900,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                              TextButton.icon(
+                                onPressed: () {
+                                  final nameCtrl = TextEditingController();
+                                  showDialog(
+                                    context: cCtx,
+                                    builder: (dCtx) => AlertDialog(
+                                      backgroundColor: AppColors.card,
+                                      title: const Text('Nueva colección',
+                                          style: TextStyle(color: Colors.white)),
+                                      content: TextField(
+                                        controller: nameCtrl,
+                                        autofocus: true,
+                                        style: const TextStyle(color: Colors.white),
+                                        decoration: const InputDecoration(
+                                          hintText: 'Ej. Favoritas 2026, Mejores 4K...',
+                                          hintStyle:
+                                              TextStyle(color: AppColors.textMuted),
+                                        ),
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(dCtx),
+                                          child: const Text('Cancelar'),
+                                        ),
+                                        ElevatedButton(
+                                          onPressed: () async {
+                                            final name = nameCtrl.text.trim();
+                                            if (name.isEmpty) return;
+                                            Navigator.pop(dCtx);
+                                            final created =
+                                                await onCreateCustomList(name);
+                                            if (created != null) {
+                                              await onToggleCustomList(
+                                                  created.id, item, true);
+                                              if (cCtx.mounted) setColState(() {});
+                                              if (context.mounted) setModalState(() {});
+                                            }
+                                          },
+                                          style: ElevatedButton.styleFrom(
+                                            backgroundColor: AppColors.pinkBright,
+                                            foregroundColor: Colors.white,
+                                          ),
+                                          child: const Text('Crear y agregar'),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                },
+                                icon: const Icon(Icons.add_rounded,
+                                    color: AppColors.orange, size: 18),
+                                label: const Text(
+                                  'Nueva',
+                                  style: TextStyle(
+                                      color: AppColors.orange,
+                                      fontWeight: FontWeight.w800),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          if (customLists.isEmpty)
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(18),
+                              decoration: BoxDecoration(
+                                color: AppColors.card,
+                                borderRadius: BorderRadius.circular(18),
+                              ),
+                              child: const Text(
+                                'Aún no tienes listas personalizadas.\nToca "+ Nueva" para crear tu primera colección.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                    color: AppColors.textSecondary, fontSize: 13.5),
+                              ),
+                            )
+                          else
+                            ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxHeight: MediaQuery.of(cCtx).size.height * 0.45,
+                              ),
+                              child: ListView.separated(
+                                shrinkWrap: true,
+                                itemCount: customLists.length,
+                                separatorBuilder: (_, _) => const SizedBox(height: 8),
+                                itemBuilder: (_, idx) {
+                                  final list = customLists[idx];
+                                  final members =
+                                      customListMemberships[list.id] ?? <String>{};
+                                  final checked = members.contains(codeKey);
+                                  return CheckboxListTile(
+                                    value: checked,
+                                    activeColor: AppColors.pinkBright,
+                                    tileColor: AppColors.card,
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(16),
+                                      side: BorderSide(
+                                        color: checked
+                                            ? AppColors.pinkBright.withValues(alpha: 0.6)
+                                            : Colors.white10,
+                                      ),
+                                    ),
+                                    title: Text(
+                                      list.name,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                    subtitle: Text(
+                                      '${members.length} ${members.length == 1 ? 'título' : 'títulos'}',
+                                      style: const TextStyle(
+                                          fontSize: 12, color: AppColors.textSecondary),
+                                    ),
+                                    onChanged: (val) async {
+                                      await onToggleCustomList(
+                                          list.id, item, val == true);
+                                      if (cCtx.mounted) setColState(() {});
+                                      if (context.mounted) setModalState(() {});
+                                    },
+                                  );
+                                },
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
               ),
             );
           }
@@ -176,7 +540,8 @@ void showJavDetailSheet({
                         ),
                         const SizedBox(height: 16),
                         if (item.streams.isEmpty)
-                          Container(
+                          // Personal Rating (1-5 stars) & Personal Note card
+                  Container(
                             padding: const EdgeInsets.all(16),
                             decoration: BoxDecoration(
                               color: AppColors.card,
@@ -198,6 +563,7 @@ void showJavDetailSheet({
                         else
                           ...List.generate(item.streams.length, (idx) {
                             final st = item.streams[idx];
+                            final isPre = GuruApiService.isStreamPreResolved(st.iframeUrl);
                             return Padding(
                               padding: const EdgeInsets.only(bottom: 10),
                               child: ListTile(
@@ -205,9 +571,11 @@ void showJavDetailSheet({
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(18),
                                   side: BorderSide(
-                                    color: idx == 0
-                                        ? AppColors.pinkBright.withValues(alpha: 0.6)
-                                        : Colors.white10,
+                                    color: isPre
+                                        ? Colors.greenAccent.withValues(alpha: 0.65)
+                                        : (idx == 0
+                                            ? AppColors.pinkBright.withValues(alpha: 0.6)
+                                            : Colors.white10),
                                   ),
                                 ),
                                 leading: const ScallopBadge(
@@ -225,11 +593,16 @@ void showJavDetailSheet({
                                   ),
                                 ),
                                 subtitle: Text(
-                                  idx == 0
-                                      ? 'Reproductor directo + PiP + DLNA • Recomendado'
-                                      : 'Reproductor directo (.m3u8 / .mp4) • Opción ${idx + 1}',
-                                  style: const TextStyle(
-                                      fontSize: 12, color: AppColors.textSecondary),
+                                  isPre
+                                      ? '⚡ Pre-resuelto en 2do plano • Inicio instantáneo'
+                                      : (idx == 0
+                                          ? 'Reproductor directo + PiP + DLNA • Recomendado'
+                                          : 'Reproductor directo (.m3u8 / .mp4) • Opción ${idx + 1}'),
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      color: isPre
+                                          ? Colors.greenAccent
+                                          : AppColors.textSecondary),
                                 ),
                                 trailing: const Icon(Icons.arrow_forward_ios_rounded,
                                     size: 16, color: AppColors.orange),
@@ -549,70 +922,238 @@ void showJavDetailSheet({
                   const SizedBox(height: 16),
 
                   // BIG REPRODUCIR BUTTON + Quick Server Picker Icon
-                  Row(
-                    children: [
-                      Expanded(
-                        child: SizedBox(
+                  Builder(builder: (_) {
+                    final prefIdx = resolvePreferredServerIndex(
+                      item.streams,
+                      preferredServer: preferredServer,
+                      lastServerName: item.lastServerName,
+                    );
+                    final isPreReady = item.streams.isNotEmpty &&
+                        GuruApiService.isStreamPreResolved(
+                            item.streams[prefIdx].iframeUrl);
+                    return Row(
+                      children: [
+                        Expanded(
+                          child: SizedBox(
+                            height: 54,
+                            child: ElevatedButton.icon(
+                              onPressed: isFetchingDetail
+                                  ? null
+                                  : () {
+                                      if (preferredServer != null &&
+                                          item.streams.isNotEmpty) {
+                                        launchPlayerAt(prefIdx);
+                                      } else {
+                                        openPlayOptions();
+                                      }
+                                    },
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: AppColors.pinkBright,
+                                foregroundColor: Colors.white,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(27),
+                                ),
+                                elevation: 4,
+                              ),
+                              icon: Icon(
+                                isPreReady
+                                    ? Icons.bolt_rounded
+                                    : Icons.play_arrow_rounded,
+                                size: 26,
+                              ),
+                              label: Text(
+                                isFetchingDetail
+                                    ? 'Cargando servidores...'
+                                    : (progress > 0.02 && progress < 0.92
+                                        ? 'Continuar (${formatDurationMs(item.lastPositionMs)})'
+                                        : (isPreReady
+                                            ? 'Reproducir ⚡ Listo'
+                                            : 'Reproducir (${item.streams.length} serv.)')),
+                                style: const TextStyle(
+                                  fontSize: 15.5,
+                                  fontWeight: FontWeight.w900,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        SizedBox(
                           height: 54,
-                          child: ElevatedButton.icon(
-                            onPressed: isFetchingDetail
-                                ? null
-                                : () {
-                                    if (preferredServer != null && item.streams.isNotEmpty) {
-                                      final idx = resolvePreferredServerIndex(
-                                        item.streams,
-                                        preferredServer: preferredServer,
-                                        lastServerName: item.lastServerName,
-                                      );
-                                      launchPlayerAt(idx);
-                                    } else {
-                                      openPlayOptions();
-                                    }
-                                  },
+                          width: 54,
+                          child: ElevatedButton(
+                            onPressed: isFetchingDetail ? null : openPlayOptions,
                             style: ElevatedButton.styleFrom(
-                              backgroundColor: AppColors.pinkBright,
-                              foregroundColor: Colors.white,
+                              backgroundColor: AppColors.cardElevated,
+                              foregroundColor: AppColors.orange,
+                              padding: EdgeInsets.zero,
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(27),
+                                side: BorderSide(
+                                  color: AppColors.orange.withValues(alpha: 0.45),
+                                ),
                               ),
-                              elevation: 4,
                             ),
-                            icon: const Icon(Icons.play_arrow_rounded, size: 28),
-                            label: Text(
-                              isFetchingDetail
-                                  ? 'Cargando servidores...'
-                                  : (progress > 0.02 && progress < 0.92
-                                      ? 'Continuar (${formatDurationMs(item.lastPositionMs)})'
-                                      : 'Reproducir (${item.streams.length} serv.)'),
-                              style: const TextStyle(
-                                fontSize: 15.5,
-                                fontWeight: FontWeight.w900,
+                            child: const Icon(Icons.dns_rounded, size: 23),
+                          ),
+                        ),
+                      ],
+                    );
+                  }),
+
+                  const SizedBox(height: 10),
+
+                  // OFFLINE DOWNLOAD ROW (DownloadManager)
+                  ListenableBuilder(
+                    listenable: DownloadManager.instance,
+                    builder: (_, _) {
+                      final dl = DownloadManager.instance.getByCode(item.code);
+                      final isDone = DownloadManager.instance.isDownloaded(item.code);
+                      if (isDone && dl != null) {
+                        final sizeMb =
+                            (dl.bytesDownloaded / (1024 * 1024)).toStringAsFixed(0);
+                        return Row(
+                          children: [
+                            Expanded(
+                              child: SizedBox(
+                                height: 48,
+                                child: ElevatedButton.icon(
+                                  onPressed: () => launchOfflinePlayer(dl.filePath),
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: const Color(0xFF14532D),
+                                    foregroundColor: Colors.white,
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(24),
+                                      side: BorderSide(
+                                        color:
+                                            Colors.greenAccent.withValues(alpha: 0.55),
+                                      ),
+                                    ),
+                                  ),
+                                  icon: const Icon(Icons.offline_pin_rounded,
+                                      color: Colors.greenAccent, size: 21),
+                                  label: Text(
+                                    'Reproducir Offline ($sizeMb MB)',
+                                    style: const TextStyle(
+                                        fontSize: 14, fontWeight: FontWeight.w800),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            SizedBox(
+                              height: 48,
+                              width: 48,
+                              child: IconButton(
+                                tooltip: 'Eliminar descarga',
+                                style: IconButton.styleFrom(
+                                  backgroundColor: const Color(0xFF4C1D2D),
+                                  foregroundColor: Colors.redAccent,
+                                ),
+                                icon: const Icon(Icons.delete_outline_rounded, size: 21),
+                                onPressed: () =>
+                                    DownloadManager.instance.deleteDownload(item.code),
+                              ),
+                            ),
+                          ],
+                        );
+                      }
+                      if (dl != null && dl.isDownloading) {
+                        final pct = (dl.progress * 100).round();
+                        final mb =
+                            (dl.bytesDownloaded / (1024 * 1024)).toStringAsFixed(1);
+                        return Container(
+                          padding:
+                              const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                          decoration: BoxDecoration(
+                            color: AppColors.card,
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                                color: AppColors.orange.withValues(alpha: 0.5)),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'Descargando offline ($pct%) • $mb MB',
+                                      style: const TextStyle(
+                                        color: AppColors.orange,
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(4),
+                                      child: LinearProgressIndicator(
+                                        value: dl.progress > 0 ? dl.progress : null,
+                                        minHeight: 5,
+                                        backgroundColor: AppColors.bg,
+                                        color: AppColors.orange,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              IconButton(
+                                tooltip: 'Cancelar descarga',
+                                icon: const Icon(Icons.close_rounded,
+                                    color: Colors.redAccent),
+                                onPressed: () =>
+                                    DownloadManager.instance.cancelDownload(item.code),
+                              ),
+                            ],
+                          ),
+                        );
+                      }
+
+                      final failedMsg =
+                          (dl != null && dl.status == 'failed') ? dl.errorMessage : null;
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          SizedBox(
+                            width: double.infinity,
+                            height: 46,
+                            child: OutlinedButton.icon(
+                              onPressed:
+                                  isFetchingDetail ? null : openDownloadServerPicker,
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.white,
+                                side: BorderSide(
+                                  color: AppColors.orange.withValues(alpha: 0.55),
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(23),
+                                ),
+                              ),
+                              icon: const Icon(Icons.download_for_offline_rounded,
+                                  color: AppColors.orange, size: 20),
+                              label: Text(
+                                failedMsg != null
+                                    ? 'Reintentar descarga offline'
+                                    : 'Descargar para ver sin internet',
+                                style: const TextStyle(
+                                    fontSize: 13.5, fontWeight: FontWeight.w800),
                               ),
                             ),
                           ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      SizedBox(
-                        height: 54,
-                        width: 54,
-                        child: ElevatedButton(
-                          onPressed: isFetchingDetail ? null : openPlayOptions,
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: AppColors.cardElevated,
-                            foregroundColor: AppColors.orange,
-                            padding: EdgeInsets.zero,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(27),
-                              side: BorderSide(
-                                color: AppColors.orange.withValues(alpha: 0.45),
+                          if (failedMsg != null && failedMsg.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4, left: 6),
+                              child: Text(
+                                failedMsg,
+                                style: const TextStyle(
+                                    color: Colors.redAccent, fontSize: 11.5),
                               ),
                             ),
-                          ),
-                          child: const Icon(Icons.dns_rounded, size: 23),
-                        ),
-                      ),
-                    ],
+                        ],
+                      );
+                    },
                   ),
 
                   const SizedBox(height: 14),
@@ -656,8 +1197,54 @@ void showJavDetailSheet({
                     ],
                   ),
 
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
 
+                  // Custom Collections Button
+                  Builder(builder: (_) {
+                    final codeKey = item.code.toUpperCase();
+                    final inCount = customLists
+                        .where((l) =>
+                            (customListMemberships[l.id] ?? const <String>{})
+                                .contains(codeKey))
+                        .length;
+                    return SizedBox(
+                      width: double.infinity,
+                      height: 44,
+                      child: ElevatedButton.icon(
+                        onPressed: openCollectionsPicker,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: inCount > 0
+                              ? const Color(0xFF332255)
+                              : AppColors.card,
+                          foregroundColor: Colors.white,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(18),
+                            side: BorderSide(
+                              color: inCount > 0
+                                  ? AppColors.pinkBright.withValues(alpha: 0.6)
+                                  : Colors.white10,
+                            ),
+                          ),
+                        ),
+                        icon: Icon(
+                          inCount > 0
+                              ? Icons.bookmark_added_rounded
+                              : Icons.bookmark_add_outlined,
+                          size: 19,
+                          color: inCount > 0 ? AppColors.orange : Colors.white70,
+                        ),
+                        label: Text(
+                          inCount > 0
+                              ? 'En $inCount ${inCount == 1 ? 'colección' : 'colecciones'} • Editar'
+                              : 'Agregar a colección personalizada',
+                          style: const TextStyle(
+                              fontSize: 13.5, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    );
+                  }),
+
+                  const SizedBox(height: 16),
                   // Personal Rating (1-5 stars) & Personal Note card
                   Container(
                     padding: const EdgeInsets.all(16),
@@ -771,6 +1358,12 @@ void showJavDetailSheet({
                           fallbackText: item.maker,
                           onTapLink: (l) => onTapFilterLink(l, 'Studio'),
                           onLongPress: (v) => copyText(v, 'Studio'),
+                          followType: 'studio',
+                          followedPaths: followedPaths,
+                          onToggleFollow: (fl) async {
+                            await onToggleFollow(fl, 'studio');
+                            if (context.mounted) setModalState(() {});
+                          },
                         ),
                         _buildFilterableRow(
                           label: 'Label',
@@ -793,6 +1386,12 @@ void showJavDetailSheet({
                               item.actress.isNotEmpty ? item.actress.join(', ') : null,
                           onTapLink: (l) => onTapFilterLink(l, 'Actriz'),
                           onLongPress: (v) => copyText(v, 'Actriz'),
+                          followType: 'actress',
+                          followedPaths: followedPaths,
+                          onToggleFollow: (fl) async {
+                            await onToggleFollow(fl, 'actress');
+                            if (context.mounted) setModalState(() {});
+                          },
                         ),
                         _buildFilterableRow(
                           label: 'Actor',
@@ -1086,6 +1685,9 @@ Widget _buildFilterableRow({
   required String? fallbackText,
   required ValueChanged<FilterLink> onTapLink,
   required ValueChanged<String> onLongPress,
+  String? followType,
+  Set<String>? followedPaths,
+  Future<void> Function(FilterLink link)? onToggleFollow,
 }) {
   final hasLinks = links != null && links.isNotEmpty;
   final hasFallback = fallbackText != null && fallbackText.trim().isNotEmpty;
@@ -1116,38 +1718,90 @@ Widget _buildFilterableRow({
                   spacing: 6,
                   runSpacing: 6,
                   children: links.map((fl) {
-                    return InkWell(
-                      onTap: () => onTapLink(fl),
-                      onLongPress: () => onLongPress(fl.name),
-                      borderRadius: BorderRadius.circular(12),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF31224F),
+                    final isFollowing = followType != null &&
+                        followedPaths != null &&
+                        followedPaths.contains(fl.path);
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        InkWell(
+                          onTap: () => onTapLink(fl),
+                          onLongPress: () => onLongPress(fl.name),
                           borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: AppColors.pink.withValues(alpha: 0.4),
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Flexible(
-                              child: Text(
-                                fl.name,
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w800,
-                                  color: Colors.white,
-                                ),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 5),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF31224F),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: AppColors.pink.withValues(alpha: 0.4),
                               ),
                             ),
-                            const SizedBox(width: 4),
-                            const Icon(Icons.search_rounded,
-                                size: 13, color: AppColors.orange),
-                          ],
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    fl.name,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w800,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                const Icon(Icons.search_rounded,
+                                    size: 13, color: AppColors.orange),
+                              ],
+                            ),
+                          ),
                         ),
-                      ),
+                        if (followType != null && onToggleFollow != null) ...[
+                          const SizedBox(width: 4),
+                          InkWell(
+                            onTap: () => onToggleFollow(fl),
+                            borderRadius: BorderRadius.circular(12),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: isFollowing
+                                    ? AppColors.pinkBright
+                                    : AppColors.cardElevated,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: isFollowing
+                                      ? AppColors.pinkBright
+                                      : Colors.white24,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    isFollowing
+                                        ? Icons.notifications_active_rounded
+                                        : Icons.person_add_alt_1_rounded,
+                                    size: 13,
+                                    color: Colors.white,
+                                  ),
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    isFollowing ? 'Siguiendo' : 'Seguir',
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
                     );
                   }).toList(),
                 )
